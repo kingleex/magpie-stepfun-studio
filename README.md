@@ -74,6 +74,10 @@ Studio 的接口本身不接收调用方传入的工具定义，插件用**提�
 - 图片/附件暂不转发；
 - Studio 内置云端工具仍存在，提示词越强越稳定，若经常跑偏可以换更强的模型或反馈。
 
+## 用量统计
+
+正常的 Studio 流末尾有 `final` 事件，插件会把准确的 `tokens_in / tokens_out / cached_tokens` 交给 magpie。原生工具调用被提前拦截、等不到 `final` 的请求，插件会用字符数估算 token（包括 Studio 服务端约 1400 token 的固定系统开销，`cached_tokens` 记为 0），让 magpie 能显示 token 数、上下文大小和速度；这类请求的 token 数是近似值。
+
 ## 局限
 
 - **每次请求都新建并删除一个 Studio 临时会话。** 多轮历史会被折叠成一条 `content` 发给 Studio，system / developer 消息进 `system_prompt`；它不会保留 Studio 网页端自己的多轮会话状态。

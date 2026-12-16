@@ -563,6 +563,47 @@ function rateWindow(leftRate, resetValue, name, span) {
   return window
 }
 
+// Studio 只在流末尾的 final 事件里给 usage；原生工具调用被提前截断时拿不到，
+// 用字符估算补一份近似值，让 magpie 的 token/上下文/速度统计有数据。
+// Studio 自己还会在服务端加一段固定的系统提示与内置工具定义（约 1400 token）。
+const STUDIO_RUNTIME_PROMPT_TOKENS = 1400
+
+function estimateTokens(text) {
+  if (typeof text !== "string" || !text) return 0
+  let cjk = 0
+  let other = 0
+  let ascii = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)
+    if (
+      (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0x4e00 && cp <= 0x9fff) ||
+      (cp >= 0x3040 && cp <= 0x30ff) ||
+      (cp >= 0xac00 && cp <= 0xd7af) ||
+      (cp >= 0xf900 && cp <= 0xfaff)
+    ) {
+      cjk += 1
+    } else if (cp < 0x80) {
+      ascii += 1
+    } else {
+      other += 1
+    }
+  }
+  return Math.max(1, Math.round(cjk * 0.9 + other * 0.8 + ascii / 4.5))
+}
+
+function estimateUsage(promptText, completionParts) {
+  const prompt = estimateTokens(promptText) + STUDIO_RUNTIME_PROMPT_TOKENS
+  let completion = 0
+  for (const part of Array.isArray(completionParts) ? completionParts : []) completion += estimateTokens(part)
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: { cached_tokens: 0 },
+  }
+}
+
 function usageOf(raw) {
   if (!raw || typeof raw !== "object") return undefined
   const prompt = clamp(num(raw.tokens_in) ?? 0, 0, Number.MAX_SAFE_INTEGER)
@@ -1034,7 +1075,7 @@ function cleanupConversation(auth, cid, messageId, aborted) {
   })()
 }
 
-function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames }) {
+function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames, promptText }) {
   const encoder = new TextEncoder()
   const id = `chatcmpl-${randomBytes(12).toString("hex")}`
   const created = Math.floor(Date.now() / 1000)
@@ -1068,9 +1109,11 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
         let toolCallCount = 0
         let emittedToolCall = false
         let interceptedNative = false
+        const completionParts = []
         const localTools = new Set(Array.isArray(localToolNames) ? localToolNames : [])
         const emitToolCall = (call) => {
           emittedToolCall = true
+          completionParts.push(call.name, call.arguments)
           const index = toolCallCount++
           chunk({
             tool_calls: [
@@ -1144,8 +1187,10 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
                 finalizeNative()
                 done = true
               } else if (type === "reasoning_delta" && typeof data.delta === "string" && data.delta) {
+                completionParts.push(data.delta)
                 chunk({ reasoning_content: data.delta })
               } else if (type === "text_delta" && typeof data.delta === "string" && data.delta) {
+                completionParts.push(data.delta)
                 if (parser) parser.push(data.delta)
                 else chunk({ content: data.delta })
               } else if (type === "final") {
@@ -1165,6 +1210,7 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
             }
           }
           if (parser && !interceptedNative) parser.finish()
+          if (!usage && (emittedToolCall || interceptedNative)) usage = estimateUsage(promptText, completionParts)
           if (!cancelled) {
             chunk({}, emittedToolCall ? "tool_calls" : finishReasonOf(finalStatus))
             if (usage) {
@@ -1315,15 +1361,18 @@ async function chatCompletions(auth, body, signal) {
     let messageId
     let interceptedNative = false
     const toolCalls = []
+    const completionParts = []
     const localTools = new Set(Array.isArray(payload.toolNames) ? payload.toolNames : [])
     const nativeBlocks = new Map()
     const parser = payload.hasTools
       ? createToolCallStreamParser({
           onContent: (chunk) => {
             text += chunk
+            completionParts.push(chunk)
           },
           onToolCall: (call) => {
             toolCalls.push(call)
+            completionParts.push(call.name, call.arguments)
           },
         })
       : null
@@ -1333,7 +1382,10 @@ async function chatCompletions(auth, body, signal) {
         .sort((a, b) => Number(a[0]) - Number(b[0]))
         .map(([, call]) => ({ name: call.name, arguments: call.args && call.args.trim() ? call.args.trim() : "{}" }))
       nativeBlocks.clear()
-      toolCalls.push(...calls)
+      for (const call of calls) {
+        toolCalls.push(call)
+        completionParts.push(call.name, call.arguments)
+      }
       interceptedNative = true
       return true
     }
@@ -1362,10 +1414,15 @@ async function chatCompletions(auth, body, signal) {
           finalizeNative()
           if (type === "done") finalStatus = data.final_status
           break
-        } else if (type === "reasoning_delta" && typeof data.delta === "string") reasoning += data.delta
-        else if (type === "text_delta" && typeof data.delta === "string") {
+        } else if (type === "reasoning_delta" && typeof data.delta === "string") {
+          reasoning += data.delta
+          completionParts.push(data.delta)
+        } else if (type === "text_delta" && typeof data.delta === "string") {
           if (parser) parser.push(data.delta)
-          else text += data.delta
+          else {
+            text += data.delta
+            completionParts.push(data.delta)
+          }
         } else if (type === "final") usage = usageOf(data.usage)
         else if (type === "error") throw new Error(String(data.message ?? data.error ?? "StepFun Studio 返回了错误"))
         else if (type === "done") {
@@ -1378,6 +1435,10 @@ async function chatCompletions(auth, body, signal) {
       return openAiErrorResponse(502, error?.message ?? "StepFun Studio 流中断", "studio_stream_error")
     }
     if (parser && !interceptedNative) parser.finish()
+    if (!usage && (toolCalls.length || interceptedNative)) {
+      const promptText = [payload.systemPrompt, payload.content].filter(Boolean).join("\n")
+      usage = estimateUsage(promptText, completionParts)
+    }
     cleanupConversation(auth, cid, messageId, interceptedNative)
     const message = { role: "assistant", content: text }
     if (reasoning) message.reasoning_content = reasoning
@@ -1408,7 +1469,7 @@ async function chatCompletions(auth, body, signal) {
   }
 
   // 3b. 流式：转成 OpenAI chat.completion.chunk SSE
-  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames }), {
+  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames, promptText: [payload.systemPrompt, payload.content].filter(Boolean).join("\n") }), {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
