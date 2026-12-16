@@ -1,6 +1,25 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { _internal } from "./index.mjs"
+
+const realFetch = globalThis.fetch
+async function withHooks(hooks, fn) {
+  _internal.setTestHooks(hooks)
+  try {
+    return await fn()
+  } finally {
+    _internal.setTestHooks({ fetch: realFetch, homedirPath: os.homedir(), readFile: undefined, now: undefined })
+  }
+}
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } })
+}
+function tempHome() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "stepfun-studio-test-"))
+}
 
 test("buildPrompt keeps system prompt and single user message", () => {
   const result = _internal.buildPrompt([
@@ -304,4 +323,282 @@ test("parser strips stray XML closing tags after a JSON tool call", () => {
 test("parseXmlToolCall handles function attribute form", () => {
   const raw = '<function=bash>\n<parameter=command>\n{"command":"ls"}\n</parameter>\n</function>'
   assert.deepEqual(_internal.parseXmlToolCall(raw), { name: "bash", arguments: '{"command":"ls"}' })
+})
+
+
+test("readLocalLogin handles missing, malformed, mismatched and valid StepCode files", async () => {
+  const home = tempHome()
+  try {
+    await withHooks({ homedirPath: home }, async () => {
+      assert.equal(_internal.readLocalLogin("cn"), undefined)
+      const dir = path.join(home, ".stepcode")
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, "step-login.json"), "{not json")
+      assert.equal(_internal.readLocalLogin("cn"), undefined)
+      const valid = {
+        version: 1,
+        profile: "step_plan",
+        appId: "10300",
+        deviceId: "dev1",
+        accessToken: "a1",
+        refreshToken: "r1",
+        accessExpiresAt: 100,
+        refreshExpiresAt: 200,
+      }
+      fs.writeFileSync(path.join(dir, "step-login.json"), JSON.stringify(valid))
+      fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify({ step: { uid: "uid-1" } }))
+      const cn = _internal.readLocalLogin("cn")
+      assert.equal(cn.login.accessToken, "a1")
+      assert.equal(cn.login.refreshToken, "r1")
+      assert.equal(cn.login.deviceId, "dev1")
+      assert.equal(cn.login.appId, "10300")
+      assert.equal(cn.uid, "uid-1")
+      assert.equal(_internal.readLocalLogin("global"), undefined)
+      fs.writeFileSync(path.join(dir, "step-login.json"), JSON.stringify({ ...valid, profile: "step_plan_oversea" }))
+      assert.equal(_internal.readLocalLogin("cn"), undefined)
+      assert.equal(_internal.readLocalLogin("global").login.refreshToken, "r1")
+      fs.writeFileSync(path.join(dir, "step-login.json"), JSON.stringify({ ...valid, refreshToken: "" }))
+      assert.equal(_internal.readLocalLogin("cn"), undefined)
+    })
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("studioHeaders builds the Oasis headers Studio expects", () => {
+  const login = { accessToken: "acc", refreshToken: "ref", deviceId: "dev-1", appId: "10300" }
+  const headers = _internal.studioHeaders("cn", login)
+  assert.equal(headers["Oasis-Token"], "acc...ref")
+  assert.ok(headers.cookie.includes("acc...ref"))
+  assert.equal(headers["Oasis-appID"], "10300")
+  assert.equal(headers["Oasis-Platform"], "web")
+  assert.equal(headers["Oasis-Webid"], "dev-1")
+  assert.equal(headers.origin, "https://studio.stepfun.com")
+})
+
+test("refreshLogin exchanges tokens through Passport and reports malformed replies", async () => {
+  const calls = []
+  const fetchMock = async (url, init = {}) => {
+    calls.push({ url: String(url), init })
+    return jsonResponse({ accessToken: { raw: "new-a", duration: 1800 }, refreshToken: { raw: "new-r" } })
+  }
+  await withHooks({ fetch: fetchMock, now: () => 1700000000000 }, async () => {
+    const old = { accessToken: "old-a", refreshToken: "old-r", deviceId: "dev", appId: "10300" }
+    const fresh = await _internal.refreshLogin("cn", old, AbortSignal.timeout(2000))
+    assert.equal(fresh.accessToken, "new-a")
+    assert.equal(fresh.refreshToken, "new-r")
+    assert.equal(fresh.accessExpiresAt, 1700000000 + 1800)
+    assert.match(calls[0].url, /PassportService\/RefreshToken$/)
+    assert.equal(calls[0].init.method, "POST")
+    assert.equal(calls[0].init.headers["Oasis-Token"], "old-a...old-r")
+  })
+  const badFetch = async () => jsonResponse({})
+  await withHooks({ fetch: badFetch }, async () => {
+    await assert.rejects(
+      () => _internal.refreshLogin("cn", { accessToken: "a", refreshToken: "r", deviceId: "d", appId: "10300" }, AbortSignal.timeout(2000)),
+      /没有返回新的 token/,
+    )
+  })
+})
+
+test("local StepCode login refreshes in memory without modifying the files", async () => {
+  const home = tempHome()
+  try {
+    const dir = path.join(home, ".stepcode")
+    fs.mkdirSync(dir, { recursive: true })
+    const loginFile = path.join(dir, "step-login.json")
+    const authFile = path.join(dir, "auth.json")
+    const loginText = JSON.stringify({
+      version: 1,
+      profile: "step_plan",
+      appId: "10300",
+      deviceId: "dev1",
+      accessToken: "old-access",
+      refreshToken: "old-refresh",
+      accessExpiresAt: 1,
+      refreshExpiresAt: 2,
+    })
+    const authText = JSON.stringify({ step: { uid: "uid-1" } })
+    fs.writeFileSync(loginFile, loginText)
+    fs.writeFileSync(authFile, authText)
+    let rateCalls = 0
+    let refreshCalls = 0
+    let persisted = 0
+    const fetchMock = async (url) => {
+      const u = String(url)
+      if (u.includes("QueryStudioRateLimit")) {
+        rateCalls += 1
+        if (rateCalls === 1) return jsonResponse({ code: "unauthenticated", message: "auth failed: token is expired" }, 401)
+        return jsonResponse({ free_rate: 0.9, credit_rate_limit: { subscription_credit_left_rate: 1, subscription_Credit_reset_time: "1798696800" } })
+      }
+      if (u.includes("PassportService/RefreshToken")) {
+        refreshCalls += 1
+        return jsonResponse({ accessToken: { raw: "new-access", duration: 1800 }, refreshToken: { raw: "new-refresh" } })
+      }
+      throw new Error("unexpected request " + u)
+    }
+    await withHooks({ homedirPath: home, fetch: fetchMock }, async () => {
+      const plugin = _internal.createPlugin({ client: { auth: { set: async () => { persisted += 1 } } } })
+      const method = plugin.auth.methods[0]
+      const started = await method.authorize({}, { signal: AbortSignal.timeout(2000) })
+      assert.equal(started.url, "")
+      assert.match(started.instructions, /已读取本机 StepCode/)
+      const out = await started.callback()
+      assert.equal(out.type, "success")
+      assert.equal(out.metadata.method, "local")
+      assert.equal(out.metadata.site, "cn")
+      assert.equal(out.metadata.login.accessToken, "new-access")
+      assert.equal(out.metadata.login.refreshToken, "new-refresh")
+      assert.equal(out.accountId, "uid-1")
+      assert.equal(refreshCalls, 1)
+      assert.equal(rateCalls, 2)
+      assert.equal(persisted, 0)
+      assert.equal(fs.readFileSync(loginFile, "utf8"), loginText)
+      assert.equal(fs.readFileSync(authFile, "utf8"), authText)
+    })
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("missing local StepCode login falls back to browser cli-login init", async () => {
+  const home = tempHome()
+  try {
+    let initBody
+    const fetchMock = async (url, init = {}) => {
+      const u = String(url)
+      if (u.includes("/cli-login/init")) {
+        initBody = JSON.parse(init.body)
+        return jsonResponse({ flow_id: "flow123", poll_interval_sec: 1, expires_at: Math.floor(Date.now() / 1000) + 60 })
+      }
+      throw new Error("unexpected request " + u)
+    }
+    await withHooks({ homedirPath: home, fetch: fetchMock }, async () => {
+      const plugin = _internal.createPlugin({ client: { auth: { set: async () => {} } } })
+      const res = await plugin.auth.methods[0].authorize({}, { signal: AbortSignal.timeout(2000) })
+      assert.match(res.url, /cli-login-remote\?flow_id=flow123/)
+      assert.equal(initBody.profile, "step_plan")
+    })
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("readEvents parses SSE events split across chunks and ignores noise", async () => {
+  const enc = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(enc.encode('event: ping\n\ndata: {"type":"text_delta","data":{"delta":"hi"}}\n\ndata: {"type":"fi'))
+      controller.enqueue(enc.encode('nal","data":{"usage":{"tokens_in":"10","tokens_out":"2","cached_tokens":"1"}}}\n\ndata: [DONE]\n\n'))
+      controller.close()
+    },
+  })
+  const response = new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const events = []
+  for await (const event of _internal.readEvents(response, undefined)) events.push(event)
+  assert.deepEqual(events, [
+    { type: "text_delta", data: { delta: "hi" } },
+    { type: "final", data: { usage: { tokens_in: "10", tokens_out: "2", cached_tokens: "1" } } },
+  ])
+})
+
+test("rateWindow and Studio error helpers normalize quota and errors", async () => {
+  const window = _internal.rateWindow(0.25, "1798696800", "5 hours", 18000)
+  assert.equal(window.used, 75)
+  assert.equal(window.span, 18000)
+  assert.equal(typeof window.resetsAt, "string")
+  assert.equal(_internal.rateWindow(1, "0", "5 hours", 18000), undefined)
+  assert.equal(_internal.studioErrorStatus(undefined, { biz_code: "STUDIO_RATE_LIMITED" }), 429)
+  assert.equal(_internal.studioErrorStatus(undefined, { biz_code: "CONTEXT_LENGTH_EXCEEDED" }), 400)
+  assert.equal(_internal.studioErrorStatus(undefined, { biz_code: "STUDIO_QUOTA_EXCEEDED" }), 429)
+  assert.equal(_internal.studioErrorStatus(undefined, { biz_code: "OTHER" }), 502)
+  assert.equal(_internal.studioErrorMessage({ message: "x" }), "x")
+  const response = _internal.openAiErrorResponse(400, "bad", "CENSORED")
+  assert.equal(response.status, 400)
+  const body = await response.json()
+  assert.equal(body.error.code, "CENSORED")
+  assert.equal(body.error.type, "invalid_request_error")
+})
+
+test("auth.usage normalizes Studio quota windows and reports read errors", async () => {
+  const login = { accessToken: "a", refreshToken: "r", deviceId: "d", appId: "10300" }
+  const fetchMock = async (url) => {
+    const u = String(url)
+    if (u.includes("QueryStudioRateLimit")) {
+      return jsonResponse({
+        free_rate: 0.96,
+        five_hour_usage_left_rate: 1,
+        five_hour_usage_reset_time: "0",
+        weekly_usage_left_rate: 1,
+        weekly_usage_reset_time: "0",
+        credit_rate_limit: { subscription_credit_left_rate: 0.75, subscription_Credit_reset_time: "1798696800" },
+      })
+    }
+    if (u.includes("GetStepPlanStatus")) return jsonResponse({ subscription: { name: "Pro" } })
+    throw new Error("unexpected request " + u)
+  }
+  await withHooks({ fetch: fetchMock }, async () => {
+    const plugin = _internal.createPlugin({ client: { auth: { set: async () => {} } } })
+    const out = await plugin.auth.usage(async () => ({ type: "api", key: "k", metadata: { site: "cn", login } }))
+    assert.equal(out.plan, "Step Plan Pro")
+    assert.equal(out.windows[0].name, "Studio 创作额度")
+    assert.equal(out.windows[0].used, 25)
+    assert.ok(out.windows[0].resetsAt)
+    assert.equal(out.windows[1].name, "Studio 免费额度")
+    assert.equal(out.windows[1].used, 4)
+  })
+  await withHooks({ fetch: async () => { throw new Error("network down") } }, async () => {
+    const plugin = _internal.createPlugin({ client: { auth: { set: async () => {} } } })
+    const out = await plugin.auth.usage(async () => ({ type: "api", key: "k", metadata: { site: "cn", login } }))
+    assert.match(out.error, /network down/)
+    assert.deepEqual(out.windows, [])
+  })
+})
+
+test("provider fetch retries CENSORED by moving system prompt into content", async () => {
+  const login = { accessToken: "a", refreshToken: "r", deviceId: "d", appId: "10300" }
+  const sse =
+    'data: {"type":"message_start","data":{"message_id":"m1"}}\n\n' +
+    'data: {"type":"text_delta","data":{"delta":"ok"}}\n\n' +
+    'data: {"type":"message_stop","data":{"status":"MESSAGE_STATUS_SUCCESS"}}\n\n' +
+    'data: {"type":"final","data":{"usage":{"tokens_in":"10","tokens_out":"2","cached_tokens":"0"}}}\n\n' +
+    'data: {"type":"done","data":{"final_status":"MESSAGE_STATUS_SUCCESS"}}\n\n'
+  const streamBodies = []
+  const fetchMock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("CreateConversation")) return jsonResponse({ conversation: { conversation_id: "c1" } })
+    if (u.includes("DeleteConversation")) return jsonResponse({})
+    if (u.includes("/studio/stream")) {
+      streamBodies.push(JSON.parse(init.body))
+      if (streamBodies.length === 1) return jsonResponse({ biz_code: "CENSORED", message: "input did not pass safety review" }, 400)
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    throw new Error("unexpected request " + u)
+  }
+  await withHooks({ fetch: fetchMock }, async () => {
+    const plugin = _internal.createPlugin({ client: { auth: { set: async () => {} } } })
+    const auth = { type: "api", key: "test-key", metadata: { site: "cn", login } }
+    const loader = await plugin.auth.loader(async () => auth)
+    const res = await loader.fetch("https://studio.stepfun.com/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "step-5", stream: false, messages: [{ role: "system", content: "SYS RULES" }, { role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 200)
+    const out = await res.json()
+    assert.equal(out.choices[0].message.content, "ok")
+    assert.equal(streamBodies.length, 2)
+    assert.ok(streamBodies[0].chat.system_prompt.includes("SYS RULES"))
+    assert.equal(streamBodies[1].chat.system_prompt, undefined)
+    assert.match(streamBodies[1].chat.content, /SYS RULES/)
+    assert.match(streamBodies[1].chat.content, /\[USER MESSAGE\]/)
+  })
+})
+
+test("missing, malformed and non-tool JSON are handled without throwing", () => {
+  assert.equal(_internal.parseToolCallBlock("not json", new Set(["Read"])), undefined)
+  assert.equal(_internal.parseToolCallBlock('{"name":"Read"}', new Set(["Read"])).name, "Read")
+  assert.equal(_internal.parseToolCallBlock('{"name":"Other","arguments":{}}', new Set(["Read"])), undefined)
+  assert.equal(_internal.parseXmlToolCall("<function>"), undefined)
+  assert.equal(_internal.estimateTokens(""), 0)
+  assert.equal(_internal.normalizeLogin({}), undefined)
 })

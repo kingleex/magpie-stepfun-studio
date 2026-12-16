@@ -114,6 +114,8 @@ Studio 套餐的并发上限是 12 个请求。Claude Code / ZCode 同时跑多�
 ```sh
 node --check index.mjs
 node --test
+# 或用 Bun + 隔离 HOME 跑（不碰真实账号与网络）：
+HOME=$(mktemp -d) bun test
 ```
 
 修改后 magpie 窗口里把 Plugins 页的这个插件关掉再打开即可重新加载（命令行调用会启动独立的插件宿主，自动读最新代码）。

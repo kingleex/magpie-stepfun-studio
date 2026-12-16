@@ -216,6 +216,14 @@ let readFileImpl = readFileSync
 let homedirPath = osHomedir()
 let nowImpl = () => Date.now()
 
+// 测试钩子：把网络、文件系统和 home 目录注入成可替换实现，测试不碰真实账号与网络。
+function setTestHooks(hooks = {}) {
+  if ("fetch" in hooks) fetchImpl = hooks.fetch ?? globalThis.fetch
+  if ("homedirPath" in hooks) homedirPath = hooks.homedirPath ?? osHomedir()
+  if ("readFile" in hooks) readFileImpl = hooks.readFile ?? readFileSync
+  if ("now" in hooks) nowImpl = hooks.now ?? (() => Date.now())
+}
+
 // ---------------------------------------------------------------------------
 // 会话（Oasis）刷新与持久化
 // ---------------------------------------------------------------------------
@@ -2131,4 +2139,17 @@ export const _internal = {
   estimatePromptCache,
   rememberPrompt,
   parseXmlToolCall,
+  setTestHooks,
+  readLocalLogin,
+  ensureFreshLogin,
+  refreshLogin,
+  studioHeaders,
+  passportHeaders,
+  readEvents,
+  errorFromResponse,
+  openAiErrorResponse,
+  studioErrorStatus,
+  studioErrorMessage,
+  rateWindow,
+  estimateTokens,
 }
