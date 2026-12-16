@@ -62,7 +62,8 @@ magpie quota stepfun-studio
 
 ## 局限
 
-- **不支持 OpenAI 的 tools / tool_choice / 函数调用。** Studio Playground 的接口不接受调用方提供的工具定义，插件只能转发文本。模型在 magpie 里标记为 `tool_call: false`；依赖工具调用的 coding agent（Claude Code 等）不能把这条路当完整替代。
+- **不能用于 Claude Code 等本地 coding agent。** Studio 的 Playground 模型运行在 Studio 自己的云端工作区，自带 `python`、`file_write`、`document_parser` 等云端工具，会在云端沙箱（如 `/home/jovyan`）里写文件；Studio 的接口不接受调用方传入的本地工具定义（Claude Code 的 Read/Edit/Bash 等），所以模型看不到、也改不了你本机的仓库。要在 Claude Code 里写代码，请改用支持工具调用的 `stepfun-cn/step-5`（StepFun 官方 Step Plan API）；Studio 模型留给纯文本聊天和写作。
+- **不支持 OpenAI 的 tools / tool_choice / 函数调用。** Studio Playground 的接口不接受调用方提供的工具定义，插件只能转发文本。模型在 magpie 里标记为 `tool_call: false`。
 - **每次请求都新建并删除一个 Studio 临时会话。** 多轮历史会被折叠成一条 `content` 发给 Studio，system / developer 消息进 `system_prompt`；它不会保留 Studio 网页端自己的多轮会话状态。
 - **暂不转发图片等附件。** 模型列表按文本输入暴露。
 - **默认开启思考。** Studio 的模型默认 `thinking: true`，会先输出 `reasoning_delta`，插件把它放在 `reasoning_content`。如果请求的 `max_tokens` 很小（例如 16），思考可能把预算用完、正文为空，magpie 会报 “an empty reply”；把 `max_tokens` 调大即可。
