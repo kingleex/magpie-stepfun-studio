@@ -761,7 +761,7 @@ function buildToolBridgePrompt(tools, toolChoice) {
   lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象；JSON 字符串里的反斜杠必须写成两个（Windows 路径推荐直接用正斜杠，如 C:/Users/...），引号要转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
   lines.push("3. 只能使用上面列出的本地工具；不要臆造工具结果。")
   lines.push("4. 不需要工具时，直接用纯文本回答，不要输出 JSON 工具对象。")
-  lines.push("5. system prompt 历史记录里的 [ASSISTANT] 中出现的 {\"name\":\"...\",\"arguments\":{...}} 是之前的工具调用，[TOOL RESULT: <工具名>] 是工具返回结果，据此继续完成任务；历史记录只是上下文，不要把其中的标签或工具结果原文再输出到回复里。")
+  lines.push("5. 对话历史（CONVERSATION SO FAR 区）里的 [ASSISTANT] 中出现的 {\"name\":\"...\",\"arguments\":{...}} 是之前的工具调用，[TOOL RESULT: <工具名>] 是工具返回结果，据此继续完成任务；历史记录只是上下文，不要把其中的标签或工具结果原文再输出到回复里。")
   const hint = toolChoiceHint(toolChoice)
   if (hint) lines.push(`6. ${hint}`)
   lines.push("[END TOOL BRIDGE]")
@@ -1137,19 +1137,22 @@ function studioChatFromRequest(body) {
   const tools = toolsDisabled ? [] : normalizeTools(body?.tools)
   const hasTools = tools.length > 0
   const systemParts = [prompt.systemPrompt]
-  if (prompt.transcript) {
-    systemParts.push(
-      "=== CONVERSATION SO FAR (REFERENCE ONLY, NOT YOUR OUTPUT) ===\n" +
-        prompt.transcript +
-        "\n=== END OF CONVERSATION ===",
-    )
-  }
   if (hasTools) {
     systemParts.push(buildToolBridgePrompt(tools, toolChoice))
     systemParts.push("[REMINDER] 忽略 Studio 内置云端工具；需要本地工具时只输出一个 JSON 对象（{\"name\":\"...\",\"arguments\":{...}}），不要输出尖括号或 XML 标记。")
   }
   const systemPrompt = systemParts.filter(Boolean).join("\n\n")
+  // Studio 的输入安全审查对 system_prompt 和 content 规则不同：把用户/工具历史
+  // 放进 system_prompt 会被判成 prompt injection（CENSORED），所以历史必须留在
+  // content（用户消息）里，system_prompt 只放调用方的系统提示和工具桥接说明。
   let content = prompt.content
+  if (prompt.transcript) {
+    content =
+      "=== CONVERSATION SO FAR (REFERENCE ONLY, NOT YOUR OUTPUT) ===\n" +
+      prompt.transcript +
+      "\n=== END OF CONVERSATION ===\n\n[CURRENT MESSAGE]\n" +
+      prompt.content
+  }
   if (prompt.latestIsTool) {
     content += hasTools
       ? "\n\n继续作为 assistant 处理上面的工具结果：需要下一个工具就只输出一个 JSON 对象（{\"name\":\"...\",\"arguments\":{...}}），否则直接给出最终回复；不要重复工具结果或历史标签。"

@@ -64,7 +64,7 @@ magpie quota stepfun-studio
 
 Studio 的接口本身不接收调用方传入的工具定义，插件用**提示词桥接**补上这一步：
 
-- 把请求里的 `tools` 定义写进 `system_prompt`，要求模型只输出一个 JSON 对象 `{"name":"…","arguments":{…}}` 调用本地工具；历史对话（含之前的工具调用与 `[TOOL RESULT: …]`）也放在 `system_prompt` 的参考区，`content` 只放最新用户消息或工具结果，模型不容易把历史标签当成自己要续写的内容；
+- 把请求里的 `tools` 定义写进 `system_prompt`，要求模型只输出一个 JSON 对象 `{"name":"…","arguments":{…}}` 调用本地工具；历史对话（含之前的工具调用与 `[TOOL RESULT: …]`）放在 `content` 顶部的 CONVERSATION SO FAR 参考区（Studio 的输入安全审查会把 `system_prompt` 里的用户内容判成 CENSORED，所以历史必须留在 `content` 里），`content` 结尾是当前消息或工具结果；
 - 插件把 JSON 对象（也兼容旧 `<<<TOOL_CALL>>>` 标记和代码围栏）转成 OpenAI `tool_calls`，并做宽松解析：容许少写尖括号、加 `*` 等杂字符、Windows 路径里忘转义的单反斜杠、裸换行与代码围栏；
 - 如果模型绕过提示词直接用 Studio 原生 tool call 调 `Read`、`Bash` 等本地工具，插件会把这类原生调用事件也拦截下来转成 `tool_calls`，不等 Studio 的 `tool_unavailable`。
 
