@@ -55,8 +55,8 @@ test("rowFromStudioModel exposes limits and no tool calls", () => {
   assert.equal(row.name, "Step 5")
   assert.equal(row.limit.context, 1024000)
   assert.equal(row.limit.output, 64000)
-  assert.equal(row.tool_call, false)
-  assert.equal(row.capabilities.toolcall, false)
+  assert.equal(row.tool_call, true)
+  assert.equal(row.capabilities.toolcall, true)
   assert.equal(row.capabilities.reasoning, true)
 })
 
@@ -76,4 +76,76 @@ test("parseSseLine reads Studio events and ignores DONE", () => {
   })
   assert.equal(_internal.parseSseLine("data: [DONE]"), undefined)
   assert.equal(_internal.parseSseLine("event: ping"), undefined)
+})
+
+
+test("studioChatFromRequest injects a tool bridge prompt when tools are present", () => {
+  const payload = _internal.studioChatFromRequest({
+    model: "step-5",
+    messages: [
+      { role: "system", content: "You are Claude Code." },
+      { role: "user", content: "read package.json" },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "Read",
+          description: "Read a local file",
+          parameters: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"] },
+        },
+      },
+    ],
+  })
+  assert.equal(payload.hasTools, true)
+  assert.match(payload.systemPrompt, /EXTERNAL TOOL BRIDGE/)
+  assert.match(payload.systemPrompt, /- Read: Read a local file/)
+  assert.match(payload.systemPrompt, /You are Claude Code\./)
+  assert.match(payload.chat.system_prompt, /<<<TOOL_CALL>>>/)
+})
+
+test("studioChatFromRequest skips tools when tool_choice is none", () => {
+  const payload = _internal.studioChatFromRequest({
+    model: "step-5",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "Read", description: "x", parameters: {} } }],
+    tool_choice: "none",
+  })
+  assert.equal(payload.hasTools, false)
+  assert.doesNotMatch(payload.systemPrompt, /EXTERNAL TOOL BRIDGE/)
+})
+
+test("createToolCallStreamParser handles split markers and multiple calls", () => {
+  const content = []
+  const calls = []
+  const parser = _internal.createToolCallStreamParser({
+    onContent: (text) => content.push(text),
+    onToolCall: (call) => calls.push(call),
+  })
+  parser.push("Checking")
+  parser.push(" now.\n<<<TOOL_")
+  parser.push('CALL>>>{"name":"Read","arguments":{"file_path":"a.txt"}}<<<END_TOOL_')
+  parser.push('CALL>>>\nThen <<<TOOL_CALL>>>{"name":"Bash","arguments":{"command":"ls"}}<<<END_TOOL_CALL>>> done')
+  parser.finish()
+  assert.match(content.join(""), /Checking now\./)
+  assert.match(content.join(""), /done$/)
+  assert.deepEqual(calls, [
+    { name: "Read", arguments: '{"file_path":"a.txt"}' },
+    { name: "Bash", arguments: '{"command":"ls"}' },
+  ])
+})
+
+test("buildPrompt renders previous tool calls and results", () => {
+  const result = _internal.buildPrompt([
+    { role: "user", content: "read a.txt" },
+    {
+      role: "assistant",
+      content: "I will read it.",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "Read", arguments: '{"file_path":"a.txt"}' } }],
+    },
+    { role: "tool", tool_call_id: "call_1", content: "hello from file" },
+    { role: "user", content: "continue" },
+  ])
+  assert.match(result.content, /<<<TOOL_CALL>>>\{"name":"Read","arguments":\{"file_path":"a.txt"\}\}<<<END_TOOL_CALL>>>/)
+  assert.match(result.content, /Tool result \(Read\):\nhello from file/)
 })

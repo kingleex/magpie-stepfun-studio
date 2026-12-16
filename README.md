@@ -60,10 +60,22 @@ curl http://127.0.0.1:3425/v1/chat/completions \
 magpie quota stepfun-studio
 ```
 
+## 工具调用（Claude Code / OpenCode）
+
+Studio 的接口本身不接收调用方传入的工具定义，插件用**提示词桥接**补上这一步：
+
+- 把请求里的 `tools` 定义写进 `system_prompt`，要求模型用 `<<<TOOL_CALL>>>{"name":"…","arguments":{…}}<<<END_TOOL_CALL>>>` 文本块调用本地工具；
+- 插件把文本块转成 OpenAI `tool_calls`，多轮 `tool` 结果会折回对话记录给模型继续；
+- 如果模型绕过提示词直接用 Studio 原生 tool call 调 `Read`、`Bash` 等本地工具，插件会把这类原生调用事件也拦截下来转成 `tool_calls`，不等 Studio 的 `tool_unavailable`。
+
+这套桥接对 Claude Code 的 Read / Edit / Write / Bash / Glob 等工具实测可用，但它是模拟出来的：
+
+- 模型偶尔可能不按格式输出，或少见地调用 Studio 内置的 `python` / `file_write` 云工具（那会在 Studio 云端沙箱执行，改不到本机），失败时重试一次通常就好；
+- 图片/附件暂不转发；
+- Studio 内置云端工具仍存在，提示词越强越稳定，若经常跑偏可以换更强的模型或反馈。
+
 ## 局限
 
-- **不能用于 Claude Code 等本地 coding agent。** Studio 的 Playground 模型运行在 Studio 自己的云端工作区，自带 `python`、`file_write`、`document_parser` 等云端工具，会在云端沙箱（如 `/home/jovyan`）里写文件；Studio 的接口不接受调用方传入的本地工具定义（Claude Code 的 Read/Edit/Bash 等），所以模型看不到、也改不了你本机的仓库。要在 Claude Code 里写代码，请改用支持工具调用的 `stepfun-cn/step-5`（StepFun 官方 Step Plan API）；Studio 模型留给纯文本聊天和写作。
-- **不支持 OpenAI 的 tools / tool_choice / 函数调用。** Studio Playground 的接口不接受调用方提供的工具定义，插件只能转发文本。模型在 magpie 里标记为 `tool_call: false`。
 - **每次请求都新建并删除一个 Studio 临时会话。** 多轮历史会被折叠成一条 `content` 发给 Studio，system / developer 消息进 `system_prompt`；它不会保留 Studio 网页端自己的多轮会话状态。
 - **暂不转发图片等附件。** 模型列表按文本输入暴露。
 - **默认开启思考。** Studio 的模型默认 `thinking: true`，会先输出 `reasoning_delta`，插件把它放在 `reasoning_content`。如果请求的 `max_tokens` 很小（例如 16），思考可能把预算用完、正文为空，magpie 会报 “an empty reply”；把 `max_tokens` 调大即可。

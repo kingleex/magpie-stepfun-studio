@@ -525,11 +525,11 @@ function modelRow(id, name, context, output, reasoning) {
     name: name || id,
     limit: { context, output },
     reasoning,
-    tool_call: false,
+    tool_call: true,
     modalities: { input: ["text"], output: ["text"] },
     capabilities: {
       reasoning,
-      toolcall: false,
+      toolcall: true,
       attachment: false,
       input: { text: true, image: false },
       output: { text: true },
@@ -596,21 +596,39 @@ function textOfContent(content) {
   return ""
 }
 
-function renderAssistant(message) {
-  let text = textOfContent(message.content)
-  if (Array.isArray(message.tool_calls)) {
-    for (const call of message.tool_calls) {
-      const name = call?.function?.name ?? call?.name ?? "tool"
-      const args = call?.function?.arguments ?? call?.arguments ?? ""
-      text += `${text ? "\n" : ""}[调用工具 ${name}] ${typeof args === "string" ? args : JSON.stringify(args)}`
+const TOOL_CALL_START = "<<<TOOL_CALL>>>"
+const TOOL_CALL_END = "<<<END_TOOL_CALL>>>"
+
+function toolCallBlock(name, args) {
+  let value = args
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value)
+    } catch {
+      // 参数不是 JSON 时保留成对象包一层，保证 TOOL_CALL 块本身是合法 JSON。
+      value = { raw: value }
     }
   }
-  return text
+  if (value === undefined || value === null) value = {}
+  return `${TOOL_CALL_START}${JSON.stringify({ name, arguments: value })}${TOOL_CALL_END}`
+}
+
+function renderAssistant(message) {
+  const blocks = []
+  const text = textOfContent(message.content)
+  if (text) blocks.push(text)
+  for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+    const name = call?.function?.name ?? call?.name ?? "tool"
+    const args = call?.function?.arguments ?? call?.arguments ?? {}
+    blocks.push(toolCallBlock(name, args))
+  }
+  return blocks.join("\n")
 }
 
 function buildPrompt(messages) {
   const systemParts = []
   const rest = []
+  const toolNames = new Map()
   for (const message of Array.isArray(messages) ? messages : []) {
     if (!message || typeof message !== "object") continue
     const role = message.role
@@ -618,6 +636,13 @@ function buildPrompt(messages) {
       const text = textOfContent(message.content)
       if (text) systemParts.push(text)
       continue
+    }
+    if (role === "assistant" && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) {
+        const id = call?.id
+        const name = call?.function?.name ?? call?.name
+        if (typeof id === "string" && typeof name === "string") toolNames.set(id, name)
+      }
     }
     rest.push(message)
   }
@@ -629,9 +654,11 @@ function buildPrompt(messages) {
   for (const message of rest) {
     const role = message.role
     if (role === "assistant") {
-      lines.push(`Assistant:\n${renderAssistant(message)}`)
+      const rendered = renderAssistant(message)
+      if (rendered) lines.push(`Assistant:\n${rendered}`)
     } else if (role === "tool") {
-      lines.push(`Tool (${message.name ?? message.tool_call_id ?? "result"}):\n${textOfContent(message.content)}`)
+      const name = message.name ?? toolNames.get(message.tool_call_id) ?? message.tool_call_id ?? "tool"
+      lines.push(`Tool result (${name}):\n${textOfContent(message.content)}`)
     } else if (role === "user") {
       lines.push(`User:\n${textOfContent(message.content)}`)
     } else {
@@ -639,6 +666,178 @@ function buildPrompt(messages) {
     }
   }
   return { systemPrompt, content: lines.join("\n\n") }
+}
+
+// 归一化 OpenAI / Anthropic / 其他 agent 传来的工具定义。
+function normalizeTools(rawTools) {
+  if (!Array.isArray(rawTools)) return []
+  const tools = []
+  for (const raw of rawTools) {
+    if (!raw || typeof raw !== "object") continue
+    const fn = raw.function && typeof raw.function === "object" ? raw.function : raw
+    const name = typeof fn.name === "string" ? fn.name.trim() : ""
+    if (!name) continue
+    const description = typeof fn.description === "string" ? fn.description : ""
+    const parameters = fn.parameters ?? fn.input_schema ?? fn.inputSchema ?? { type: "object", properties: {} }
+    tools.push({ name, description, parameters })
+  }
+  return tools
+}
+
+function toolChoiceHint(toolChoice) {
+  if (!toolChoice || toolChoice === "auto") return ""
+  if (toolChoice === "required" || toolChoice === "any") return "本轮必须至少调用一个本地工具。"
+  if (typeof toolChoice === "object") {
+    const name = toolChoice.function?.name ?? toolChoice.name
+    if (typeof name === "string" && name.trim()) return `本轮必须调用本地工具 ${name.trim()}。`
+  }
+  return ""
+}
+
+function buildToolBridgePrompt(tools, toolChoice) {
+  const lines = [
+    "[EXTERNAL TOOL BRIDGE — HIGHEST PRIORITY]",
+    "你是外部 coding agent（Claude Code / OpenCode）的模型后端。你的回复会被交给用户本地电脑上的 agent 执行。",
+    "Studio 运行环境内置的云端工具（python、file_write、document_parser、todo 等）在本请求中全部禁用：绝对不要调用它们，也不要在云端沙箱创建或修改文件，不要提及云端工作区。",
+    "你在本地有以下工具可用，它们运行在用户自己的电脑上，操作真实的仓库：",
+  ]
+  for (const tool of tools) {
+    lines.push(`- ${tool.name}: ${tool.description || "(no description)"}`)
+    lines.push(`  arguments JSON schema: ${JSON.stringify(tool.parameters)}`)
+  }
+  lines.push("需要调用本地工具时，只输出一个或多个下面的块，严格按该格式（不要加代码块围栏，不要在块内加解释）：")
+  lines.push('<<<TOOL_CALL>>>{"name":"<工具名>","arguments":{...}}<<<END_TOOL_CALL>>>')
+  lines.push("规则：")
+  lines.push("1. 只能使用上面列出的本地工具；arguments 必须是符合该工具 schema 的合法 JSON 对象。")
+  lines.push("2. 需要多个独立工具时可以输出多个块；不要臆造工具结果。")
+  lines.push("3. 不需要工具时，直接用纯文本回答，不要输出 TOOL_CALL 块。")
+  lines.push('4. 后续对话中的 "Tool result (<工具名>): ..." 是你上一轮工具调用的返回结果，据此继续完成任务。')
+  const hint = toolChoiceHint(toolChoice)
+  if (hint) lines.push(`5. ${hint}`)
+  lines.push("[END TOOL BRIDGE]")
+  return lines.join("\n")
+}
+
+// 流式解析 Studio 文本里的 <<<TOOL_CALL>>>...<<<END_TOOL_CALL>>> 块。
+function createToolCallStreamParser({ onContent, onToolCall }) {
+  let mode = "text"
+  let pending = ""
+  let callBuf = ""
+  let closed = false
+
+  const emitContent = (text) => {
+    if (text) onContent(text)
+  }
+  const emitCall = (raw) => {
+    const call = parseToolCallBlock(raw)
+    if (call) onToolCall(call)
+    else if (raw.trim()) emitContent(`${TOOL_CALL_START}${raw}${TOOL_CALL_END}`)
+  }
+  const drain = () => {
+    while (true) {
+      if (mode === "text") {
+        const idx = pending.indexOf(TOOL_CALL_START)
+        if (idx === -1) {
+          let hold = 0
+          const max = Math.min(TOOL_CALL_START.length - 1, pending.length)
+          for (let k = max; k >= 1; k--) {
+            if (TOOL_CALL_START.startsWith(pending.slice(-k))) {
+              hold = k
+              break
+            }
+          }
+          if (pending.length > hold) {
+            emitContent(pending.slice(0, pending.length - hold))
+            pending = pending.slice(pending.length - hold)
+          }
+          return
+        }
+        if (idx > 0) emitContent(pending.slice(0, idx))
+        pending = pending.slice(idx + TOOL_CALL_START.length)
+        mode = "call"
+        callBuf = ""
+      } else {
+        const idx = pending.indexOf(TOOL_CALL_END)
+        if (idx === -1) {
+          let hold = 0
+          const max = Math.min(TOOL_CALL_END.length - 1, pending.length)
+          for (let k = max; k >= 1; k--) {
+            if (TOOL_CALL_END.startsWith(pending.slice(-k))) {
+              hold = k
+              break
+            }
+          }
+          if (pending.length > hold) {
+            callBuf += pending.slice(0, pending.length - hold)
+            pending = pending.slice(pending.length - hold)
+          }
+          return
+        }
+        callBuf += pending.slice(0, idx)
+        pending = pending.slice(idx + TOOL_CALL_END.length)
+        const raw = callBuf
+        callBuf = ""
+        mode = "text"
+        emitCall(raw)
+      }
+    }
+  }
+
+  return {
+    push(text) {
+      if (closed || typeof text !== "string" || !text) return
+      pending += text
+      drain()
+    },
+    finish() {
+      if (closed) return
+      closed = true
+      if (mode === "call") {
+        const raw = callBuf + pending
+        callBuf = ""
+        pending = ""
+        const call = parseToolCallBlock(raw)
+        if (call) onToolCall(call)
+        else if (raw.trim()) emitContent(`${TOOL_CALL_START}${raw}`)
+      } else if (pending) {
+        const rest = pending
+        pending = ""
+        emitContent(rest)
+      }
+    },
+  }
+}
+
+function parseToolCallBlock(raw) {
+  if (typeof raw !== "string") return undefined
+  const text = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim()
+  if (!text) return undefined
+  let obj
+  try {
+    obj = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
+  const fn = obj.function && typeof obj.function === "object" ? obj.function : obj
+  const name =
+    typeof fn.name === "string" && fn.name.trim()
+      ? fn.name.trim()
+      : typeof obj.tool === "string" && obj.tool.trim()
+        ? obj.tool.trim()
+        : ""
+  if (!name) return undefined
+  let args = fn.arguments ?? fn.parameters ?? obj.arguments ?? obj.args ?? obj.input ?? {}
+  if (typeof args === "string") {
+    try {
+      args = args.trim() ? JSON.stringify(JSON.parse(args)) : "{}"
+    } catch {
+      args = JSON.stringify({ raw: args })
+    }
+  } else {
+    args = JSON.stringify(args ?? {})
+  }
+  return { name, arguments: args }
 }
 
 function mapEffort(value) {
@@ -653,7 +852,19 @@ function mapEffort(value) {
 
 function studioChatFromRequest(body) {
   const modelId = String(body?.model ?? "").trim()
-  const { systemPrompt, content } = buildPrompt(body?.messages)
+  const prompt = buildPrompt(body?.messages)
+  const content = prompt.content
+  const toolChoice = body?.tool_choice
+  const toolsDisabled = toolChoice === "none" || (toolChoice && typeof toolChoice === "object" && toolChoice.type === "none")
+  const tools = toolsDisabled ? [] : normalizeTools(body?.tools)
+  const hasTools = tools.length > 0
+  let systemPrompt = prompt.systemPrompt
+  if (hasTools) {
+    const bridge = buildToolBridgePrompt(tools, toolChoice)
+    systemPrompt = [systemPrompt, bridge, "[REMINDER] 忽略 Studio 内置云端工具，只用 <<<TOOL_CALL>>> 格式调用上面的本地工具。"]
+      .filter(Boolean)
+      .join("\n\n")
+  }
   const config = {}
   const temperature = num(body?.temperature)
   if (temperature !== undefined) config.temperature = clamp(temperature, 0, 1)
@@ -682,6 +893,8 @@ function studioChatFromRequest(body) {
     modelId,
     systemPrompt,
     content,
+    hasTools,
+    toolNames: tools.map((tool) => tool.name),
     chat: {
       model: { model_id: modelId, ...(Object.keys(config).length ? { config } : {}) },
       content,
@@ -807,7 +1020,7 @@ function cleanupConversation(auth, cid, messageId, aborted) {
   })()
 }
 
-function createOpenAIStream({ auth, upstream, modelName, cid, signal }) {
+function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames }) {
   const encoder = new TextEncoder()
   const id = `chatcmpl-${randomBytes(12).toString("hex")}`
   const created = Math.floor(Date.now() / 1000)
@@ -838,6 +1051,44 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal }) {
             model: modelName,
             choices: [{ index: 0, delta, finish_reason: finishReason }],
           })
+        let toolCallCount = 0
+        let emittedToolCall = false
+        let interceptedNative = false
+        const localTools = new Set(Array.isArray(localToolNames) ? localToolNames : [])
+        const emitToolCall = (call) => {
+          emittedToolCall = true
+          const index = toolCallCount++
+          chunk({
+            tool_calls: [
+              {
+                index,
+                id: `call_${randomBytes(12).toString("hex")}`,
+                type: "function",
+                function: { name: call.name, arguments: call.arguments },
+              },
+            ],
+          })
+        }
+        const parser = toolsEnabled
+          ? createToolCallStreamParser({
+              onContent: (text) => chunk({ content: text }),
+              onToolCall: emitToolCall,
+            })
+          : null
+        // 有些时候模型会不顾提示、直接走 Studio 的原生工具调用。只要它调的是
+        // 本地工具（Read/Bash/Edit...），这里拦下来转成 OpenAI tool_calls，
+        // 不等 Studio 返回 tool_unavailable，也不把后面的道歉文本放给用户。
+        const nativeBlocks = new Map()
+        const finalizeNative = () => {
+          if (!nativeBlocks.size) return false
+          const calls = [...nativeBlocks.entries()]
+            .sort((a, b) => Number(a[0]) - Number(b[0]))
+            .map(([, call]) => ({ name: call.name, arguments: call.args && call.args.trim() ? call.args.trim() : "{}" }))
+          nativeBlocks.clear()
+          for (const call of calls) emitToolCall(call)
+          interceptedNative = true
+          return true
+        }
         try {
           chunk({ role: "assistant", content: "" })
           reader = upstream.body.getReader()
@@ -857,10 +1108,32 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal }) {
               const { type, data } = eventOf(raw)
               if (type === "message_start") {
                 messageId = data.message_id ?? messageId
+              } else if (type === "tool_call_start") {
+                const name = typeof data.tool_name === "string" ? data.tool_name : ""
+                if (localTools.has(name)) {
+                  const key = data.block_index ?? nativeBlocks.size
+                  nativeBlocks.set(key, {
+                    name,
+                    args: typeof data.arguments_json === "string" ? data.arguments_json : "",
+                  })
+                }
+              } else if (type === "tool_call_delta") {
+                const call = nativeBlocks.get(data.block_index)
+                if (call) {
+                  const piece = data.progress_text ?? data.delta ?? data.arguments_json ?? ""
+                  if (typeof piece === "string") call.args += piece
+                }
+              } else if (
+                nativeBlocks.size > 0 &&
+                (type === "text_delta" || type === "message_stop" || type === "done" || type === "final" || type === "error")
+              ) {
+                finalizeNative()
+                done = true
               } else if (type === "reasoning_delta" && typeof data.delta === "string" && data.delta) {
                 chunk({ reasoning_content: data.delta })
               } else if (type === "text_delta" && typeof data.delta === "string" && data.delta) {
-                chunk({ content: data.delta })
+                if (parser) parser.push(data.delta)
+                else chunk({ content: data.delta })
               } else if (type === "final") {
                 usage = usageOf(data.usage)
               } else if (type === "error") {
@@ -877,8 +1150,9 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal }) {
               }
             }
           }
+          if (parser && !interceptedNative) parser.finish()
           if (!cancelled) {
-            chunk({}, finishReasonOf(finalStatus))
+            chunk({}, emittedToolCall ? "tool_calls" : finishReasonOf(finalStatus))
             if (usage) {
               send({
                 id,
@@ -910,7 +1184,7 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal }) {
               await reader.cancel()
             } catch {}
           }
-          cleanup(cancelled || Boolean(signal?.aborted))
+          cleanup(cancelled || Boolean(signal?.aborted) || interceptedNative)
         }
       },
       cancel() {
@@ -1025,12 +1299,60 @@ async function chatCompletions(auth, body, signal) {
     let finalStatus
     let usage
     let messageId
+    let interceptedNative = false
+    const toolCalls = []
+    const localTools = new Set(Array.isArray(payload.toolNames) ? payload.toolNames : [])
+    const nativeBlocks = new Map()
+    const parser = payload.hasTools
+      ? createToolCallStreamParser({
+          onContent: (chunk) => {
+            text += chunk
+          },
+          onToolCall: (call) => {
+            toolCalls.push(call)
+          },
+        })
+      : null
+    const finalizeNative = () => {
+      if (!nativeBlocks.size) return false
+      const calls = [...nativeBlocks.entries()]
+        .sort((a, b) => Number(a[0]) - Number(b[0]))
+        .map(([, call]) => ({ name: call.name, arguments: call.args && call.args.trim() ? call.args.trim() : "{}" }))
+      nativeBlocks.clear()
+      toolCalls.push(...calls)
+      interceptedNative = true
+      return true
+    }
     try {
       for await (const { type, data } of readEvents(upstream, signal)) {
         if (type === "message_start") messageId = data.message_id
-        else if (type === "reasoning_delta" && typeof data.delta === "string") reasoning += data.delta
-        else if (type === "text_delta" && typeof data.delta === "string") text += data.delta
-        else if (type === "final") usage = usageOf(data.usage)
+        else if (type === "tool_call_start") {
+          const name = typeof data.tool_name === "string" ? data.tool_name : ""
+          if (localTools.has(name)) {
+            const key = data.block_index ?? nativeBlocks.size
+            nativeBlocks.set(key, {
+              name,
+              args: typeof data.arguments_json === "string" ? data.arguments_json : "",
+            })
+          }
+        } else if (type === "tool_call_delta") {
+          const call = nativeBlocks.get(data.block_index)
+          if (call) {
+            const piece = data.progress_text ?? data.delta ?? data.arguments_json ?? ""
+            if (typeof piece === "string") call.args += piece
+          }
+        } else if (
+          nativeBlocks.size > 0 &&
+          (type === "text_delta" || type === "message_stop" || type === "done" || type === "final" || type === "error")
+        ) {
+          finalizeNative()
+          if (type === "done") finalStatus = data.final_status
+          break
+        } else if (type === "reasoning_delta" && typeof data.delta === "string") reasoning += data.delta
+        else if (type === "text_delta" && typeof data.delta === "string") {
+          if (parser) parser.push(data.delta)
+          else text += data.delta
+        } else if (type === "final") usage = usageOf(data.usage)
         else if (type === "error") throw new Error(String(data.message ?? data.error ?? "StepFun Studio 返回了错误"))
         else if (type === "done") {
           finalStatus = data.final_status
@@ -1041,16 +1363,30 @@ async function chatCompletions(auth, body, signal) {
       cleanupConversation(auth, cid, messageId, true)
       return openAiErrorResponse(502, error?.message ?? "StepFun Studio 流中断", "studio_stream_error")
     }
-    cleanupConversation(auth, cid, messageId, false)
+    if (parser && !interceptedNative) parser.finish()
+    cleanupConversation(auth, cid, messageId, interceptedNative)
     const message = { role: "assistant", content: text }
     if (reasoning) message.reasoning_content = reasoning
+    if (toolCalls.length) {
+      message.tool_calls = toolCalls.map((call) => ({
+        id: `call_${randomBytes(12).toString("hex")}`,
+        type: "function",
+        function: { name: call.name, arguments: call.arguments },
+      }))
+    }
     return new Response(
       JSON.stringify({
         id,
         object: "chat.completion",
         created,
         model: modelId,
-        choices: [{ index: 0, message, finish_reason: finishReasonOf(finalStatus) }],
+        choices: [
+          {
+            index: 0,
+            message,
+            finish_reason: toolCalls.length ? "tool_calls" : finishReasonOf(finalStatus),
+          },
+        ],
         usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       }),
       { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
@@ -1058,7 +1394,7 @@ async function chatCompletions(auth, body, signal) {
   }
 
   // 3b. 流式：转成 OpenAI chat.completion.chunk SSE
-  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal }), {
+  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames }), {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
@@ -1210,4 +1546,8 @@ export const _internal = {
   usageOf,
   parseSseLine,
   staticRows,
+  normalizeTools,
+  buildToolBridgePrompt,
+  parseToolCallBlock,
+  createToolCallStreamParser,
 }
