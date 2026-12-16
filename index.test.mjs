@@ -282,3 +282,26 @@ test("estimated usage includes cached prompt prefix tokens", () => {
   assert.ok(usage.prompt_tokens_details.cached_tokens > 0)
   assert.ok(usage.prompt_tokens_details.cached_tokens <= usage.prompt_tokens)
 })
+
+
+test("parser strips stray XML closing tags after a JSON tool call", () => {
+  const content = []
+  const calls = []
+  const parser = _internal.createToolCallStreamParser({
+    onContent: (text) => content.push(text),
+    onToolCall: (call) => calls.push(call),
+    localToolNames: ["bash"],
+  })
+  parser.push('{"name":"bash","arguments":{"command":"ls"}}\n</parameter>\n</function>\n</tool_call_24b82c79>\n')
+  parser.push("next")
+  parser.finish()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "bash")
+  assert.match(content.join(""), /next$/)
+  assert.doesNotMatch(content.join(""), /parameter|function|tool_call_/)
+})
+
+test("parseXmlToolCall handles function attribute form", () => {
+  const raw = '<function=bash>\n<parameter=command>\n{"command":"ls"}\n</parameter>\n</function>'
+  assert.deepEqual(_internal.parseXmlToolCall(raw), { name: "bash", arguments: '{"command":"ls"}' })
+})
