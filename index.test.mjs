@@ -182,3 +182,39 @@ test("tool bridge prompt asks for one tool call per reply and no placeholders", 
   assert.match(prompt, /multi_tool_use/)
   assert.match(prompt, /bytes truncated/)
 })
+
+
+test("parser accepts two-angle marker and repairs Windows paths with single backslashes", () => {
+  const content = []
+  const calls = []
+  let malformed = 0
+  const parser = _internal.createToolCallStreamParser({
+    onContent: (text) => content.push(text),
+    onToolCall: (call) => calls.push(call),
+    onMalformed: () => malformed++,
+  })
+  parser.push("接下来读票和相关规则。\n")
+  parser.push('<<<TOOL_CALL>>{"name":"Read","arguments":{"file_path":"E:\\code\\jbinfo-performance-v2\\.scratch\\issues\\44.md"}}')
+  parser.finish()
+  assert.equal(malformed, 0)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Read")
+  assert.deepEqual(JSON.parse(calls[0].arguments), {
+    file_path: "E:\\code\\jbinfo-performance-v2\\.scratch\\issues\\44.md",
+  })
+  assert.equal(content.join("").trim(), "接下来读票和相关规则。")
+})
+
+test("parser accepts spaced markers and fenced JSON", () => {
+  const calls = []
+  const parser = _internal.createToolCallStreamParser({
+    onContent: () => {},
+    onToolCall: (call) => calls.push(call),
+    onMalformed: () => assert.fail("should not be malformed"),
+  })
+  parser.push('<<< TOOL_CALL >>>\n```json\n{"name":"Bash","arguments":{"command":"echo hi\necho bye"}}\n```\n<<< END_TOOL_CALL >>>')
+  parser.finish()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(JSON.parse(calls[0].arguments).command, "echo hi\necho bye")
+})

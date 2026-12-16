@@ -746,11 +746,11 @@ function buildToolBridgePrompt(tools, toolChoice) {
     lines.push(`- ${tool.name}: ${tool.description || "(no description)"}`)
     lines.push(`  arguments JSON schema: ${JSON.stringify(tool.parameters)}`)
   }
-  lines.push("需要调用本地工具时，只输出一个块，严格按下面格式（不要加代码块围栏，不要在块内加解释）：")
+  lines.push("需要调用本地工具时，只输出一个块，严格按下面格式（两端各是三个尖括号，不要加代码块围栏，不要在块内加解释）：")
   lines.push('<<<TOOL_CALL>>>{"name":"<工具名>","arguments":{...}}<<<END_TOOL_CALL>>>')
   lines.push("规则：")
   lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用。")
-  lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象，写成一行；字符串里的反斜杠和引号按 JSON 规则转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
+  lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象，写成一行；JSON 字符串里的反斜杠必须写成两个（Windows 路径推荐直接用正斜杠，如 C:/Users/...），引号要转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
   lines.push("3. 只能使用上面列出的本地工具；不要臆造工具结果。")
   lines.push("4. 不需要工具时，直接用纯文本回答，不要输出 TOOL_CALL 块。")
   lines.push('5. 后续对话中的 "Tool result (<工具名>): ..." 是你上一轮工具调用的返回结果，据此继续完成任务。')
@@ -761,6 +761,23 @@ function buildToolBridgePrompt(tools, toolChoice) {
 }
 
 // 流式解析 Studio 文本里的 <<<TOOL_CALL>>>...<<<END_TOOL_CALL>>> 块。
+const TOOL_CALL_START_RE = /<<+\s*TOOL_CALL\s*>>+/i
+const TOOL_CALL_END_RE = /<<+\s*END_TOOL_CALL\s*>>+/i
+
+// 流式文本末尾可能只是一个标记的前缀（如 "<<<TOOL_CAL"），先压着等下一块。
+function markerPrefixLength(text, name) {
+  let idx = text.lastIndexOf("<")
+  if (idx === -1) return 0
+  while (idx > 0 && text[idx - 1] === "<") idx -= 1
+  const tail = text.slice(idx)
+  if (tail.length > 32) return 0
+  const match = tail.match(/^<+\s*([A-Za-z_]*)\s*(>*)$/)
+  if (!match) return 0
+  const letters = match[1].toUpperCase()
+  if (!letters) return tail.length
+  return name.startsWith(letters) ? tail.length : 0
+}
+
 function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
   let mode = "text"
   let pending = ""
@@ -780,53 +797,48 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
     malformed += 1
     if (onMalformed) onMalformed(raw)
   }
-  const longestHold = (text, markers) => {
-    let hold = 0
-    const max = Math.min(Math.max(...markers.map((m) => m.length)) - 1, text.length)
-    for (let k = max; k >= 1; k--) {
-      const suffix = text.slice(-k)
-      if (markers.some((m) => m.startsWith(suffix))) {
-        hold = k
-        break
-      }
-    }
-    return hold
-  }
   const drain = () => {
     while (true) {
       if (mode === "text") {
-        const sIdx = pending.indexOf(TOOL_CALL_START)
-        const eIdx = pending.indexOf(TOOL_CALL_END)
-        // 多余的 END 标记（模型多写或错位）直接丢掉，不能当正文显示。
-        if (eIdx !== -1 && (sIdx === -1 || eIdx < sIdx)) {
-          if (eIdx > 0) emitContent(pending.slice(0, eIdx))
-          pending = pending.slice(eIdx + TOOL_CALL_END.length)
-          continue
+        const startMatch = TOOL_CALL_START_RE.exec(pending)
+        const endMatch = TOOL_CALL_END_RE.exec(pending)
+        let chosen = null
+        let kind = null
+        if (startMatch && (!endMatch || startMatch.index <= endMatch.index)) {
+          chosen = startMatch
+          kind = "start"
+        } else if (endMatch) {
+          chosen = endMatch
+          kind = "end"
         }
-        if (sIdx === -1) {
-          const hold = longestHold(pending, [TOOL_CALL_START, TOOL_CALL_END])
+        if (!chosen) {
+          const hold = Math.max(
+            markerPrefixLength(pending, "TOOL_CALL"),
+            markerPrefixLength(pending, "END_TOOL_CALL"),
+          )
           if (pending.length > hold) {
             emitContent(pending.slice(0, pending.length - hold))
             pending = pending.slice(pending.length - hold)
           }
           return
         }
-        if (sIdx > 0) emitContent(pending.slice(0, sIdx))
-        pending = pending.slice(sIdx + TOOL_CALL_START.length)
+        if (chosen.index > 0) emitContent(pending.slice(0, chosen.index))
+        pending = pending.slice(chosen.index + chosen[0].length)
+        if (kind === "end") continue
         mode = "call"
         callBuf = ""
       } else {
-        const idx = pending.indexOf(TOOL_CALL_END)
-        if (idx === -1) {
-          const hold = longestHold(pending, [TOOL_CALL_END])
+        const endMatch = TOOL_CALL_END_RE.exec(pending)
+        if (!endMatch) {
+          const hold = markerPrefixLength(pending, "END_TOOL_CALL")
           if (pending.length > hold) {
             callBuf += pending.slice(0, pending.length - hold)
             pending = pending.slice(pending.length - hold)
           }
           return
         }
-        callBuf += pending.slice(0, idx)
-        pending = pending.slice(idx + TOOL_CALL_END.length)
+        callBuf += pending.slice(0, endMatch.index)
+        pending = pending.slice(endMatch.index + endMatch[0].length)
         const raw = callBuf
         callBuf = ""
         mode = "text"
@@ -852,7 +864,10 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
       } else if (pending) {
         let rest = pending
         pending = ""
-        const hold = longestHold(rest, [TOOL_CALL_START, TOOL_CALL_END])
+        const hold = Math.max(
+          markerPrefixLength(rest, "TOOL_CALL"),
+          markerPrefixLength(rest, "END_TOOL_CALL"),
+        )
         if (hold > 0) rest = rest.slice(0, rest.length - hold)
         emitContent(rest)
       }
@@ -863,16 +878,83 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
   }
 }
 
+// 模型输出 Windows 路径时经常忘写双反斜杠（"E:\code\..."），JSON.parse 会失败。
+// 把字符串里不构成合法转义的反斜杠补成双反斜杠，并转义裸换行/制表符。
+function sanitizeJsonText(raw) {
+  let out = ""
+  let inString = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    const code = raw.charCodeAt(i)
+    if (!inString) {
+      out += ch
+      if (ch === '"') inString = true
+      continue
+    }
+    if (ch === '"') {
+      out += ch
+      inString = false
+      continue
+    }
+    if (ch === "\\") {
+      const next = raw[i + 1]
+      if (next === undefined) {
+        out += "\\\\"
+        continue
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += "\\" + next
+        i += 1
+        continue
+      }
+      if (next === "u" && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
+        out += raw.slice(i, i + 6)
+        i += 5
+        continue
+      }
+      // 非法转义（如 \c、\j、\.）：把反斜杠本身转义，保住原字符。
+      out += "\\\\"
+      continue
+    }
+    if (code < 0x20) {
+      if (ch === "\n") out += "\\n"
+      else if (ch === "\r") out += "\\r"
+      else if (ch === "\t") out += "\\t"
+      else out += " "
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+function tryParseJsonLoose(text) {
+  if (typeof text !== "string") return undefined
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  const candidates = [trimmed]
+  const start = trimmed.indexOf("{")
+  const end = trimmed.lastIndexOf("}")
+  if (start !== -1 && end > start) {
+    const brace = trimmed.slice(start, end + 1)
+    if (brace !== trimmed) candidates.push(brace)
+  }
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate)
+    } catch {}
+    try {
+      return JSON.parse(sanitizeJsonText(candidate))
+    } catch {}
+  }
+  return undefined
+}
+
 function parseToolCallBlock(raw) {
   if (typeof raw !== "string") return undefined
   const text = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim()
   if (!text) return undefined
-  let obj
-  try {
-    obj = JSON.parse(text)
-  } catch {
-    return undefined
-  }
+  const obj = tryParseJsonLoose(text)
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
   const fn = obj.function && typeof obj.function === "object" ? obj.function : obj
   const name =
@@ -884,11 +966,8 @@ function parseToolCallBlock(raw) {
   if (!name) return undefined
   let args = fn.arguments ?? fn.parameters ?? obj.arguments ?? obj.args ?? obj.input ?? {}
   if (typeof args === "string") {
-    try {
-      args = args.trim() ? JSON.stringify(JSON.parse(args)) : "{}"
-    } catch {
-      args = JSON.stringify({ raw: args })
-    }
+    const parsed = tryParseJsonLoose(args)
+    args = parsed !== undefined ? JSON.stringify(parsed) : JSON.stringify({ raw: args })
   } else {
     args = JSON.stringify(args ?? {})
   }
