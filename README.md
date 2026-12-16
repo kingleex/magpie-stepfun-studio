@@ -76,7 +76,7 @@ Studio 的接口本身不接收调用方传入的工具定义，插件用**提�
 
 ## 用量统计
 
-正常的 Studio 流末尾有 `final` 事件，插件会把准确的 `tokens_in / tokens_out / cached_tokens` 交给 magpie。原生工具调用被提前拦截、等不到 `final` 的请求，插件会用字符数估算 token（包括 Studio 服务端约 1400 token 的固定系统开销，`cached_tokens` 记为 0），让 magpie 能显示 token 数、上下文大小和速度；这类请求的 token 数是近似值。
+正常的 Studio 流末尾有 `final` 事件，插件会把准确的 `tokens_in / tokens_out / cached_tokens` 交给 magpie。原生工具调用被提前拦截、等不到 `final` 的请求，插件会用字符数估算 token（包括 Studio 服务端约 1400 token 的固定系统开销）；`cached_tokens` 按与最近同账号请求的最长公共前缀估算（加上 Studio 固定系统提示约 1024 token），让 magpie 的缓存命中率也有数据。准确的请求仍用 Studio 的 `final` 数据；估算请求的 token 与缓存数是近似值。
 
 ## 局限
 

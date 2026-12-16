@@ -251,3 +251,15 @@ test("tool bridge prompt asks for one JSON tool per reply and forbids XML marker
   assert.match(prompt, /multi_tool_use/)
   assert.match(prompt, /不要输出任何尖括号标记或 XML\/HTML 标签/)
 })
+
+test("estimated usage includes cached prompt prefix tokens", () => {
+  const key = "cache-test-" + Math.random()
+  const p1 = "system prompt\n\n[USER]\nhello world"
+  _internal.rememberPrompt(key, p1)
+  const p2 = "system prompt\n\n[USER]\nhello world\nmore"
+  const cached = _internal.estimatePromptCache(key, p2)
+  assert.ok(cached > 1024)
+  const usage = _internal.estimateUsage(p2, ["hi"], cached)
+  assert.ok(usage.prompt_tokens_details.cached_tokens > 0)
+  assert.ok(usage.prompt_tokens_details.cached_tokens <= usage.prompt_tokens)
+})

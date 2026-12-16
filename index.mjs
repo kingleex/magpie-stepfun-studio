@@ -592,15 +592,44 @@ function estimateTokens(text) {
   return Math.max(1, Math.round(cjk * 0.9 + other * 0.8 + ascii / 4.5))
 }
 
-function estimateUsage(promptText, completionParts) {
+const STUDIO_CACHED_SYSTEM_TOKENS = 1024
+const recentPrompts = new Map()
+
+function estimatePromptCache(authKey, promptText) {
+  const key = authKey || "default"
+  const list = recentPrompts.get(key) || []
+  let best = 0
+  for (const prev of list) {
+    const max = Math.min(prev.length, promptText.length)
+    let n = 0
+    while (n < max && prev.charCodeAt(n) === promptText.charCodeAt(n)) n += 1
+    if (n > 0) {
+      const tokens = estimateTokens(promptText.slice(0, n))
+      if (tokens > best) best = tokens
+    }
+  }
+  const base = list.length ? STUDIO_CACHED_SYSTEM_TOKENS : 0
+  return best + base
+}
+
+function rememberPrompt(authKey, promptText) {
+  const key = authKey || "default"
+  const list = recentPrompts.get(key) || []
+  list.push(promptText)
+  if (list.length > 8) list.shift()
+  recentPrompts.set(key, list)
+}
+
+function estimateUsage(promptText, completionParts, cachedPromptTokens = 0) {
   const prompt = estimateTokens(promptText) + STUDIO_RUNTIME_PROMPT_TOKENS
   let completion = 0
   for (const part of Array.isArray(completionParts) ? completionParts : []) completion += estimateTokens(part)
+  const cached = clamp(Math.round(cachedPromptTokens), 0, prompt)
   return {
     prompt_tokens: prompt,
     completion_tokens: completion,
     total_tokens: prompt + completion,
-    prompt_tokens_details: { cached_tokens: 0 },
+    prompt_tokens_details: { cached_tokens: cached },
   }
 }
 
@@ -1313,7 +1342,7 @@ function cleanupConversation(auth, cid, messageId, aborted) {
   })()
 }
 
-function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames, promptText }) {
+function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames, promptText, cachedPromptTokens }) {
   const encoder = new TextEncoder()
   const id = `chatcmpl-${randomBytes(12).toString("hex")}`
   const created = Math.floor(Date.now() / 1000)
@@ -1449,7 +1478,7 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
             }
           }
           if (parser && !interceptedNative) parser.finish()
-          if (!usage && (emittedToolCall || interceptedNative)) usage = estimateUsage(promptText, completionParts)
+          if (!usage && (emittedToolCall || interceptedNative)) usage = estimateUsage(promptText, completionParts, cachedPromptTokens)
           if (!cancelled) {
             chunk({}, emittedToolCall ? "tool_calls" : finishReasonOf(finalStatus))
             if (usage) {
@@ -1545,6 +1574,9 @@ async function chatCompletions(auth, body, signal) {
   if (!modelId) return openAiErrorResponse(400, "缺少 model", "invalid_model")
   const payload = studioChatFromRequest(body)
   if (!payload.content.trim()) return openAiErrorResponse(400, "messages 里没有可发送的文本", "empty_prompt")
+  const promptText = [payload.systemPrompt, payload.content].filter(Boolean).join("\n")
+  const cachedPromptTokens = estimatePromptCache(auth?.key, promptText)
+  rememberPrompt(auth?.key, promptText)
 
   // 1. 建一个临时 Studio 会话
   let cid
@@ -1676,8 +1708,7 @@ async function chatCompletions(auth, body, signal) {
     }
     if (parser && !interceptedNative) parser.finish()
     if (!usage && (toolCalls.length || interceptedNative)) {
-      const promptText = [payload.systemPrompt, payload.content].filter(Boolean).join("\n")
-      usage = estimateUsage(promptText, completionParts)
+      usage = estimateUsage(promptText, completionParts, cachedPromptTokens)
     }
     cleanupConversation(auth, cid, messageId, interceptedNative)
     const message = { role: "assistant", content: text }
@@ -1709,7 +1740,7 @@ async function chatCompletions(auth, body, signal) {
   }
 
   // 3b. 流式：转成 OpenAI chat.completion.chunk SSE
-  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames, promptText: [payload.systemPrompt, payload.content].filter(Boolean).join("\n") }), {
+  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames, promptText, cachedPromptTokens }), {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
@@ -1865,4 +1896,7 @@ export const _internal = {
   buildToolBridgePrompt,
   parseToolCallBlock,
   createToolCallStreamParser,
+  estimateUsage,
+  estimatePromptCache,
+  rememberPrompt,
 }
