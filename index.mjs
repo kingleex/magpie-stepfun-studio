@@ -593,6 +593,66 @@ function estimateTokens(text) {
 }
 
 const STUDIO_CACHED_SYSTEM_TOKENS = 1024
+const MAX_STUDIO_CONCURRENCY = 8
+const MAX_RATE_LIMIT_RETRIES = 5
+const studioSlots = new Map()
+
+// Studio 的套餐并发上限是 12；本地先排队限到 8，避免 Claude Code/ZCode 的
+// 子代理一拥而上把并发打满后全部 502。
+async function acquireStudioSlot(authKey, signal) {
+  const key = authKey || "default"
+  let state = studioSlots.get(key)
+  if (!state) {
+    state = { active: 0, queue: [] }
+    studioSlots.set(key, state)
+  }
+  const makeRelease = () => {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      state.active = Math.max(0, state.active - 1)
+      while (state.queue.length && state.active < MAX_STUDIO_CONCURRENCY) {
+        const next = state.queue.shift()
+        if (next.onAbort && next.signal) next.signal.removeEventListener("abort", next.onAbort)
+        if (next.signal?.aborted) {
+          next.reject(next.signal.reason instanceof Error ? next.signal.reason : new Error("请求已取消"))
+          continue
+        }
+        state.active += 1
+        next.resolve(makeRelease())
+      }
+    }
+  }
+  if (state.active < MAX_STUDIO_CONCURRENCY) {
+    state.active += 1
+    return makeRelease()
+  }
+  return new Promise((resolve, reject) => {
+    const entry = { resolve, reject, signal, onAbort: null }
+    if (signal) {
+      entry.onAbort = () => {
+        const idx = state.queue.indexOf(entry)
+        if (idx >= 0) state.queue.splice(idx, 1)
+        reject(signal.reason instanceof Error ? signal.reason : new Error("请求已取消"))
+      }
+      if (signal.aborted) {
+        entry.onAbort()
+        return
+      }
+      signal.addEventListener("abort", entry.onAbort, { once: true })
+    }
+    state.queue.push(entry)
+  })
+}
+
+function isStudioRateLimited(error) {
+  return error?.httpStatus === 429 || String(error?.bizCode || "").includes("STUDIO_RATE_LIMITED")
+}
+
+function retryDelayMs(attempt) {
+  return Math.min(8000, 800 * 2 ** attempt) + Math.floor(Math.random() * 300)
+}
 const recentPrompts = new Map()
 
 function estimatePromptCache(authKey, promptText) {
@@ -1312,7 +1372,7 @@ function openAiErrorResponse(status, message, code) {
 function studioErrorStatus(error, body) {
   const code = String(error?.bizCode ?? body?.biz_code ?? "")
   if (error?.httpStatus) return error.httpStatus
-  if (code === "STUDIO_QUOTA_EXCEEDED" || code === "RATE_LIMIT_EXCEEDED") return 429
+  if (code === "STUDIO_QUOTA_EXCEEDED" || code === "RATE_LIMIT_EXCEEDED" || code === "STUDIO_RATE_LIMITED") return 429
   if (code === "CONTEXT_LENGTH_EXCEEDED") return 400
   if (code === "CENSORED") return 400
   return 502
@@ -1342,7 +1402,7 @@ function cleanupConversation(auth, cid, messageId, aborted) {
   })()
 }
 
-function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames, promptText, cachedPromptTokens }) {
+function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabled, localToolNames, promptText, cachedPromptTokens, releaseSlot }) {
   const encoder = new TextEncoder()
   const id = `chatcmpl-${randomBytes(12).toString("hex")}`
   const created = Math.floor(Date.now() / 1000)
@@ -1356,6 +1416,9 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
   const cleanup = (aborted) => {
     if (cleaned) return
     cleaned = true
+    try {
+      releaseSlot?.()
+    } catch {}
     cleanupConversation(auth, cid, messageId, aborted)
   }
 
@@ -1507,22 +1570,22 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
             } catch {}
           }
         } finally {
+          cleanup(cancelled || Boolean(signal?.aborted) || interceptedNative)
           if (reader) {
             try {
               await reader.cancel()
             } catch {}
           }
-          cleanup(cancelled || Boolean(signal?.aborted) || interceptedNative)
         }
       },
       cancel() {
         cancelled = true
+        cleanup(true)
         if (reader) {
           try {
             reader.cancel().catch(() => {})
           } catch {}
         }
-        cleanup(true)
       },
     },
     { highWaterMark: 1 },
@@ -1570,6 +1633,21 @@ async function openStudioStream(auth, payload, signal) {
 }
 
 async function chatCompletions(auth, body, signal) {
+  const release = await acquireStudioSlot(auth?.key, signal)
+  let handedOff = false
+  try {
+    return await chatCompletionsInner(auth, body, signal, {
+      handoff: () => {
+        handedOff = true
+      },
+      release,
+    })
+  } finally {
+    if (!handedOff) release()
+  }
+}
+
+async function chatCompletionsInner(auth, body, signal, control) {
   const modelId = String(body?.model ?? "").trim()
   if (!modelId) return openAiErrorResponse(400, "缺少 model", "invalid_model")
   const payload = studioChatFromRequest(body)
@@ -1578,47 +1656,76 @@ async function chatCompletions(auth, body, signal) {
   const cachedPromptTokens = estimatePromptCache(auth?.key, promptText)
   rememberPrompt(auth?.key, promptText)
 
-  // 1. 建一个临时 Studio 会话
+  // 1. 建一个临时 Studio 会话，2. 发起 Studio 聊天流；并发限流时退避重试
   let cid
-  try {
-    const created = await callStudio(auth, "CreateConversation", { type: 1 }, signal)
-    cid = created?.conversation?.conversation_id ?? created?.conversation?.conversationId
-    if (!cid) return openAiErrorResponse(502, "StepFun Studio 没有返回会话编号", "studio_no_conversation")
-    cid = String(cid)
-  } catch (error) {
-    if (error?.signIn === "expired" || error?.httpStatus === 401) {
-      return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
-    }
-    return openAiErrorResponse(error?.httpStatus ?? 502, error?.message ?? "StepFun Studio 建会话失败", error?.bizCode)
-  }
-
-  // 2. 发起 Studio 聊天流
   let upstream
-  try {
-    upstream = await openStudioStream(
-      auth,
-      { conversation_id: cid, kind: "chat", chat: payload.chat },
-      signal ? AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]) : AbortSignal.timeout(STREAM_TIMEOUT_MS),
-    )
-  } catch (error) {
-    cleanupConversation(auth, cid, undefined, true)
-    if (error?.signIn === "expired") {
-      return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const created = await callStudio(auth, "CreateConversation", { type: 1 }, signal)
+      cid = created?.conversation?.conversation_id ?? created?.conversation?.conversationId
+      if (!cid) return openAiErrorResponse(502, "StepFun Studio 没有返回会话编号", "studio_no_conversation")
+      cid = String(cid)
+    } catch (error) {
+      if (error?.signIn === "expired" || error?.httpStatus === 401) {
+        return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
+      }
+      if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES) {
+        try {
+          await pause(retryDelayMs(attempt), signal)
+        } catch {
+          return openAiErrorResponse(499, "请求已取消", "aborted")
+        }
+        continue
+      }
+      return openAiErrorResponse(error?.httpStatus ?? 502, error?.message ?? "StepFun Studio 建会话失败", error?.bizCode)
     }
-    return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
-  }
 
-  if (!upstream.ok) {
-    const errorBody = await readJson(upstream).catch(() => undefined)
-    cleanupConversation(auth, cid, undefined, true)
-    const code = errorBody?.biz_code || errorBody?.code
-    const status = studioErrorStatus(undefined, errorBody)
-    const message = studioErrorMessage(errorBody, `StepFun Studio 返回 HTTP ${upstream.status}`)
-    return openAiErrorResponse(status === 200 ? 502 : status, message, typeof code === "string" ? code : undefined)
-  }
-  if (!upstream.body) {
-    cleanupConversation(auth, cid, undefined, true)
-    return openAiErrorResponse(502, "StepFun Studio 没有返回响应体", "studio_empty")
+    try {
+      upstream = await openStudioStream(
+        auth,
+        { conversation_id: cid, kind: "chat", chat: payload.chat },
+        signal ? AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]) : AbortSignal.timeout(STREAM_TIMEOUT_MS),
+      )
+    } catch (error) {
+      cleanupConversation(auth, cid, undefined, true)
+      cid = undefined
+      if (error?.signIn === "expired") {
+        return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
+      }
+      if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES) {
+        try {
+          await pause(retryDelayMs(attempt), signal)
+        } catch {
+          return openAiErrorResponse(499, "请求已取消", "aborted")
+        }
+        continue
+      }
+      return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
+    }
+
+    if (!upstream.ok) {
+      const errorBody = await readJson(upstream).catch(() => undefined)
+      cleanupConversation(auth, cid, undefined, true)
+      cid = undefined
+      const code = errorBody?.biz_code || errorBody?.code
+      const status = studioErrorStatus(undefined, errorBody)
+      const message = studioErrorMessage(errorBody, `StepFun Studio 返回 HTTP ${upstream.status}`)
+      const rateLimited = code === "STUDIO_RATE_LIMITED" || upstream.status === 429
+      if (rateLimited && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
+        try {
+          await pause(retryDelayMs(attempt), signal)
+        } catch {
+          return openAiErrorResponse(499, "请求已取消", "aborted")
+        }
+        continue
+      }
+      return openAiErrorResponse(status === 200 ? 502 : status, message, typeof code === "string" ? code : undefined)
+    }
+    if (!upstream.body) {
+      cleanupConversation(auth, cid, undefined, true)
+      return openAiErrorResponse(502, "StepFun Studio 没有返回响应体", "studio_empty")
+    }
+    break
   }
 
   // 3a. 非流式：把 SSE 收集成一条完成的 chat.completion
@@ -1740,7 +1847,8 @@ async function chatCompletions(auth, body, signal) {
   }
 
   // 3b. 流式：转成 OpenAI chat.completion.chunk SSE
-  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames, promptText, cachedPromptTokens }), {
+  control.handoff()
+  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal, toolsEnabled: payload.hasTools, localToolNames: payload.toolNames, promptText, cachedPromptTokens, releaseSlot: control.release }), {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
