@@ -1,0 +1,48 @@
+{
+  "name": "magpie-stepfun-studio",
+  "version": "0.1.0",
+  "description": "StepFun Studio (studio.stepfun.com) as an OpenCode/magpie provider: uses your StepFun account session to call Studio's chat stream, list Studio's models, and show the Studio creation quota.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-provider",
+    "magpie",
+    "magpie-plugin",
+    "stepfun",
+    "stepfun-studio",
+    "studio",
+    "auth"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test"
+  },
+  "magpie": {
+    "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' width='64' height='64'%3E%3Crect width='24' height='24' rx='5' fill='%231a73e8'/%3E%3Cpath fill='%23fff' d='M8.762 19.614H4.376v-4.386h4.386v4.386zm5.423 0H9.798v-4.386h4.387v4.386zm0-5.42H9.798V9.81h4.387v4.386zm0-5.418H9.798V4.39h4.387v4.386zm5.422-.004h-4.386V4.386h4.386v4.386z'/%3E%3C/svg%3E",
+    "name": "StepFun Studio",
+    "summary": {
+      "en": "Uses your StepFun account's Studio session (StepCode local login or browser cli-login) to serve Studio Playground models and the 40% Studio creation quota on OpenAI-compatible chat; no tool calls (unofficial).",
+      "zh": "用 StepFun 账号的 Studio 会话（本机 StepCode 登录或浏览器 cli-login）接入 Studio Playground 模型和套餐附带的 40% 专属创作额度，走 OpenAI 兼容对话；不支持工具调用（非官方）。"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kingleex/magpie-stepfun-studio.git"
+  },
+  "homepage": "https://github.com/kingleex/magpie-stepfun-studio#readme",
+  "bugs": {
+    "url": "https://github.com/kingleex/magpie-stepfun-studio/issues"
+  }
+}

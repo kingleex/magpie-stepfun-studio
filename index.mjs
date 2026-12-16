@@ -1,0 +1,1213 @@
+// StepFun Studio（studio.stepfun.com）for OpenCode and magpie.
+//
+// Studio 的「专属创作额度」（Step Plan 订阅附带的 40%）只走 Studio 自己的
+// 网页接口，与 StepPlan / 按量付费 API 是两套账。这个插件复用 StepFun 账号
+// 的 Oasis 会话（本机 StepCode 的登录，或 StepCode 自己的浏览器 cli-login），
+// 把 Studio Playground 的聊天流包装成 OpenAI 兼容的 /chat/completions：
+//
+//   建会话   POST <studio>/api/step.openapi.devcenter.Dashboard/CreateConversation
+//   对话流   POST <studio>/api/stdhttp/v1/studio/stream   （SSE，text_delta / reasoning_delta）
+//   删会话   POST <studio>/api/step.openapi.devcenter.Dashboard/DeleteConversation
+//   模型表   POST <studio>/api/step.openapi.devcenter.Dashboard/GetStudioPlaygroundConfig
+//   额度     POST <studio>/api/step.openapi.devcenter.Dashboard/QueryStudioRateLimit
+//
+// 会话鉴权用 Oasis 头：Oasis-Token（"<access>...<refresh>"）、Oasis-appID、
+// Oasis-Platform: web、Oasis-Webid，外加同值的 cookie。access token 过期时
+// 用 platform 的 PassportService/RefreshToken 换新并写回插件凭据。
+//
+// 局限：
+//   - Studio 的聊天不是标准函数调用接口，插件不支持 OpenAI 的 tools / tool_choice；
+//   - 每次 OpenAI 请求都新建一个 Studio 会话、结束后删除，历史消息会折叠成
+//     一条 content（system 消息进 system_prompt），不能保留 Studio 自己的多轮状态；
+//   - 图片等附件暂未转发。
+//
+// 非官方插件：接口取自 Studio 网页端，服务端变动可能让它失效；用套餐的
+// 网页额度跑第三方客户端是否被 StepFun 条款允许由使用者自行判断。
+
+import { randomBytes } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { homedir as osHomedir } from "node:os"
+import { join } from "node:path"
+
+const ID = "stepfun-studio"
+
+const SITES = {
+  cn: {
+    label: "国内站",
+    studio: "https://studio.stepfun.com",
+    platform: "https://platform.stepfun.com",
+    profile: "step_plan",
+    appId: "10300",
+  },
+  global: {
+    label: "国际站",
+    studio: "https://studio.stepfun.ai",
+    platform: "https://platform.stepfun.ai",
+    profile: "step_plan_oversea",
+    appId: "20700",
+  },
+}
+
+const RPC_PREFIX = "/api/step.openapi.devcenter.Dashboard/"
+const STREAM_PATH = "/api/stdhttp/v1/studio/stream"
+const CLI_LOGIN_PATH = "/api/stdhttp/v1/cli-login"
+const CLI_AUTHORIZE_PATH = "/cli-login-remote"
+const PASSPORT_REFRESH_PATH = "/passport/proto.api.passport.v1.PassportService/RefreshToken"
+
+const CLIENT = {
+  name: "stepcode",
+  version: "1.0.1",
+  platform: `${process.platform}-${process.arch}`,
+}
+
+const REQUEST_TIMEOUT_MS = 30 * 1000
+const STREAM_TIMEOUT_MS = 10 * 60 * 1000
+const POLL_MIN_MS = 1000
+const POLL_MAX_MS = 60 * 1000
+const MAX_LOGIN_WAIT_MS = 15 * 60 * 1000
+
+// Studio 的 /api/... 对浏览器 UA 放行；保留一个常见的桌面 Chrome UA。
+const STUDIO_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// Studio Playground 的模型上限。Studio 自己的配置只给 max_tokens 上限（64000），
+// 上下文窗口取 StepCode 客户端模型表里的数字。
+const KNOWN_LIMITS = {
+  "step-5": { context: 1024000, output: 64000 },
+  "step-5-preview": { context: 1024000, output: 64000 },
+  "step-3.7-flash": { context: 262144, output: 64000 },
+  "step-3.5-flash-2603": { context: 262144, output: 64000 },
+}
+
+const STATIC_MODELS = [
+  { id: "step-5", name: "Step 5", context: 1024000, output: 64000, reasoning: true },
+  { id: "step-5-preview", name: "Step 5 Preview", context: 1024000, output: 64000, reasoning: true },
+  { id: "step-3.7-flash", name: "Step 3.7 Flash", context: 262144, output: 64000, reasoning: true },
+  { id: "step-3.5-flash-2603", name: "Step 3.5 Flash", context: 262144, output: 64000, reasoning: true },
+]
+
+function num(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined
+  if (typeof value !== "string" || !value.trim()) return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function clamp(value, low, high) {
+  return Math.min(high, Math.max(low, value))
+}
+
+function roundPct(value) {
+  return Math.round(clamp(value, 0, 100) * 100) / 100
+}
+
+// Studio 的时间戳字符串里，秒级（<= 1e12）与毫秒级都可能出现。
+function timeOf(value) {
+  const raw = num(value)
+  if (raw === undefined || raw <= 0) return undefined
+  const date = new Date(raw <= 1e12 ? raw * 1000 : raw)
+  return Number.isFinite(date.getTime()) ? date : undefined
+}
+
+function siteOf(auth) {
+  const site = auth?.metadata?.site
+  return typeof site === "string" && SITES[site] ? site : "cn"
+}
+
+function normalizeLogin(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const accessToken = raw.accessToken ?? raw.access_token
+  const refreshToken = raw.refreshToken ?? raw.refresh_token
+  if (typeof accessToken !== "string" || !accessToken || typeof refreshToken !== "string" || !refreshToken) {
+    return undefined
+  }
+  const deviceId = raw.deviceId ?? raw.device_id ?? ""
+  const appId = raw.appId ?? raw.app_id ?? ""
+  return {
+    accessToken,
+    refreshToken,
+    deviceId: String(deviceId || ""),
+    appId: String(appId || ""),
+    ...(num(raw.accessExpiresAt) !== undefined ? { accessExpiresAt: num(raw.accessExpiresAt) } : {}),
+  }
+}
+
+function storedLoginOf(auth) {
+  return normalizeLogin(auth?.metadata?.login)
+}
+
+function loginSignature(login) {
+  return login ? `${login.accessToken}|${login.refreshToken}` : ""
+}
+
+function siteProfile(siteId) {
+  return SITES[siteId].profile
+}
+
+function defaultAppId(siteId) {
+  return SITES[siteId].appId
+}
+
+function appIdOf(siteId, login) {
+  return login?.appId || defaultAppId(siteId)
+}
+
+// Studio 网页与 platform dashboard 共用的 Oasis 会话头。
+function studioHeaders(siteId, login) {
+  const site = SITES[siteId]
+  const token = `${login.accessToken}...${login.refreshToken}`
+  const headers = {
+    "content-type": "application/json",
+    "connect-protocol-version": "1",
+    "Oasis-Token": token,
+    cookie: `Oasis-Token=${token}`,
+    "Oasis-appID": appIdOf(siteId, login),
+    "Oasis-Platform": "web",
+    "Oasis-Language": "zh",
+    "user-agent": STUDIO_UA,
+    origin: site.studio,
+    referer: `${site.studio}/`,
+  }
+  if (login.deviceId) headers["Oasis-Webid"] = login.deviceId
+  return headers
+}
+
+// platform.stepfun.com 的 Passport 接口也认这一组头，但 origin 换到 platform。
+function passportHeaders(siteId, login) {
+  const site = SITES[siteId]
+  const headers = studioHeaders(siteId, login)
+  headers.origin = site.platform
+  headers.referer = `${site.platform}/`
+  return headers
+}
+
+async function readJson(response) {
+  const text = await response.text()
+  if (!text.trim()) return undefined
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+function errorFromResponse(status, body, fallback) {
+  const message =
+    (body && typeof body === "object" && (body.error?.message || body.message || body.msg)) || fallback || `HTTP ${status}`
+  const code = body && typeof body === "object" ? body.biz_code || body.code : undefined
+  return Object.assign(new Error(`${message}`), {
+    httpStatus: status,
+    bizCode: typeof code === "string" ? code : undefined,
+  })
+}
+
+async function requestJson(url, init = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout
+  const response = await fetchImpl(url, { ...init, redirect: "error", signal })
+  const body = await readJson(response)
+  if (!response.ok) throw errorFromResponse(response.status, body, `StepFun 请求失败（HTTP ${response.status}）`)
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("StepFun 返回的不是 JSON 对象")
+  return body
+}
+
+let fetchImpl = globalThis.fetch
+let readFileImpl = readFileSync
+let homedirPath = osHomedir()
+let nowImpl = () => Date.now()
+
+// ---------------------------------------------------------------------------
+// 会话（Oasis）刷新与持久化
+// ---------------------------------------------------------------------------
+
+const refreshedLogins = new Map()
+const failedLogins = new Map()
+
+function loginStateOf(auth) {
+  const stored = storedLoginOf(auth)
+  const cached = refreshedLogins.get(auth?.key)
+  if (!cached) return stored
+  if (!stored || loginSignature(stored) === cached.from) return cached.login
+  refreshedLogins.delete(auth?.key)
+  return stored
+}
+
+async function persistLogin(auth, login) {
+  const stored = storedLoginOf(auth)
+  refreshedLogins.set(auth.key, { from: loginSignature(stored), login })
+  if (typeof client?.auth?.set !== "function") return
+  const body = { type: "api", key: auth.key, metadata: { ...auth.metadata, login } }
+  await client.auth.set({ path: { id: ID }, body })
+}
+
+async function refreshLogin(siteId, login, signal) {
+  const site = SITES[siteId]
+  const body = await requestJson(
+    `${site.platform}${PASSPORT_REFRESH_PATH}`,
+    {
+      method: "POST",
+      headers: passportHeaders(siteId, login),
+      body: "{}",
+      signal,
+    },
+  )
+  const accessToken = body?.accessToken?.raw
+  const refreshToken = body?.refreshToken?.raw ?? login.refreshToken
+  if (typeof accessToken !== "string" || !accessToken || typeof refreshToken !== "string" || !refreshToken) {
+    throw new Error("StepFun 会话续期没有返回新的 token")
+  }
+  const duration = num(body?.accessToken?.duration)
+  return {
+    ...login,
+    accessToken,
+    refreshToken,
+    ...(duration !== undefined && duration > 0 ? { accessExpiresAt: Math.floor(nowImpl() / 1000) + duration } : {}),
+  }
+}
+
+async function rpc(siteId, login, method, body, signal) {
+  const site = SITES[siteId]
+  return requestJson(
+    `${site.studio}${RPC_PREFIX}${method}`,
+    {
+      method: "POST",
+      headers: studioHeaders(siteId, login),
+      body: JSON.stringify(body ?? {}),
+      signal,
+    },
+  )
+}
+
+// withLogin 用一份当前会话调 Studio；401 时续期一次并写回凭据。
+async function withLogin(auth, signal, fn) {
+  const siteId = siteOf(auth)
+  const login = loginStateOf(auth)
+  if (!login) {
+    throw Object.assign(new Error("还没有登录 StepFun Studio"), { signIn: "expired" })
+  }
+  if (failedLogins.get(auth?.key) === loginSignature(login)) {
+    throw Object.assign(new Error("StepFun Studio 登录已过期，请重新登录"), { signIn: "expired" })
+  }
+  try {
+    return await fn(siteId, login)
+  } catch (error) {
+    if (error?.httpStatus !== 401) throw error
+    let fresh
+    try {
+      fresh = await refreshLogin(siteId, login, signal)
+    } catch (refreshError) {
+      failedLogins.set(auth.key, loginSignature(login))
+      throw Object.assign(new Error(`StepFun Studio 登录续期失败：${refreshError?.message ?? refreshError}`), {
+        signIn: "expired",
+      })
+    }
+    // 续期后的会话先拿去重试，成功了才写回凭据，避免把无效会话存下来。
+    const result = await fn(siteId, fresh)
+    failedLogins.delete(auth?.key)
+    await persistLogin(auth, fresh).catch(() => undefined)
+    return result
+  }
+}
+
+async function callStudio(auth, method, body, signal) {
+  return withLogin(auth, signal, (siteId, login) => rpc(siteId, login, method, body, signal))
+}
+
+// ---------------------------------------------------------------------------
+// 登录：本机 StepCode 会话 / 浏览器 cli-login
+// ---------------------------------------------------------------------------
+
+function readLocalLogin(siteId) {
+  let text
+  try {
+    text = readFileImpl(join(homedirPath, ".stepcode", "step-login.json"))
+  } catch {
+    return undefined
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  const profile = typeof parsed?.profile === "string" ? parsed.profile : ""
+  if (profile && profile !== siteProfile(siteId)) return undefined
+  const login = normalizeLogin(parsed)
+  if (!login) return undefined
+  let uid
+  try {
+    const authFile = JSON.parse(readFileImpl(join(homedirPath, ".stepcode", "auth.json")))
+    const step = authFile?.step
+    if (step && typeof step.uid === "string" && step.uid) uid = step.uid
+  } catch {}
+  return { login, uid }
+}
+
+async function verifyStudioSession(siteId, login, signal) {
+  await rpc(siteId, login, "QueryStudioRateLimit", {}, signal)
+}
+
+async function ensureFreshLogin(siteId, login, signal) {
+  try {
+    await verifyStudioSession(siteId, login, signal)
+    return login
+  } catch (error) {
+    if (error?.httpStatus !== 401) throw error
+    const fresh = await refreshLogin(siteId, login, signal)
+    await verifyStudioSession(siteId, fresh, signal)
+    return fresh
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function pause(ms, signal) {
+  if (!signal) return sleep(ms)
+  return new Promise((resolve, reject) => {
+    let timer
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new Error("StepFun 登录已取消"))
+    }
+    timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+async function initLogin(siteId, signal) {
+  const site = SITES[siteId]
+  const pollToken = randomBytes(32).toString("hex")
+  const body = await requestJson(
+    `${site.platform}${CLI_LOGIN_PATH}/init`,
+    {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        authorization: `Bearer ${pollToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ profile: siteProfile(siteId), origin: site.platform, client: CLIENT }),
+      signal,
+    },
+  )
+  const flowId = typeof body.flow_id === "string" ? body.flow_id : ""
+  if (!/^[A-Za-z0-9._-]{1,128}$/u.test(flowId)) throw new Error("StepFun 登录没有给出可用的流程编号")
+  const intervalSec = num(body.poll_interval_sec)
+  if (intervalSec === undefined || intervalSec < 1) throw new Error("StepFun 登录没有给出轮询间隔")
+  const expiresAt = num(body.expires_at)
+  if (expiresAt === undefined || expiresAt <= 0) throw new Error("StepFun 登录没有给出有效期")
+  return {
+    siteId,
+    pollToken,
+    flowId,
+    intervalMs: clamp(intervalSec * 1000, POLL_MIN_MS, POLL_MAX_MS),
+    expiresAtMs: Math.min(expiresAt * 1000, nowImpl() + MAX_LOGIN_WAIT_MS),
+    authorizeUrl: `${site.platform}${CLI_AUTHORIZE_PATH}?flow_id=${encodeURIComponent(flowId)}`,
+  }
+}
+
+async function pollLogin(flow, signal) {
+  const site = SITES[flow.siteId]
+  const body = await requestJson(
+    `${site.platform}${CLI_LOGIN_PATH}/poll/${encodeURIComponent(flow.flowId)}`,
+    {
+      headers: { accept: "application/json", authorization: `Bearer ${flow.pollToken}` },
+      signal,
+    },
+  )
+  const state = body.state
+  if (state === "pending") return undefined
+  if (state === "failed") {
+    throw Object.assign(
+      new Error(body.reason === "denied" ? "这次 StepFun 登录在浏览器里被拒绝" : "这次 StepFun 登录没有完成"),
+      { terminal: true },
+    )
+  }
+  if (state !== "ready") throw Object.assign(new Error("StepFun 登录返回了未知状态"), { terminal: true })
+  const credential = body.credential
+  if (!credential || typeof credential !== "object") {
+    throw Object.assign(new Error("StepFun 登录没有返回凭据"), { terminal: true })
+  }
+  const login = normalizeLogin(credential.login)
+  if (!login) throw Object.assign(new Error("StepFun 登录没有返回 Oasis 会话"), { terminal: true })
+  const uid = typeof body.uid === "string" && body.uid ? body.uid : undefined
+  return { login, uid }
+}
+
+async function waitForLogin(flow, signal) {
+  let lastError
+  while (nowImpl() < flow.expiresAtMs) {
+    if (signal?.aborted) throw signal.reason ?? new Error("StepFun 登录已取消")
+    try {
+      const ready = await pollLogin(flow, signal)
+      if (ready) return ready
+      lastError = undefined
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (error?.terminal) throw error
+      const status = error?.httpStatus
+      const retryable = status === undefined || status === 408 || status === 429 || status >= 500
+      if (!retryable) throw error
+      lastError = error
+    }
+    await pause(flow.intervalMs, signal)
+  }
+  throw new Error(
+    lastError ? `StepFun 登录在批准之前过期了，最后一次失败：${lastError.message}` : "StepFun 登录在批准之前过期了，请重新登录",
+  )
+}
+
+function success(login, siteId, method, uid) {
+  const key = `studio:${login.deviceId || uid || siteId}`
+  return {
+    type: "success",
+    key,
+    ...(uid ? { accountId: uid } : {}),
+    metadata: {
+      site: siteId,
+      method,
+      ...(uid ? { uid } : {}),
+      login,
+    },
+  }
+}
+
+// 一个登录入口：优先读本机 StepCode 的 Oasis 会话（它自带站点），
+// 读不到再走 StepFun 自己的浏览器 cli-login（默认国内站）。
+function oauthMethod() {
+  return {
+    type: "oauth",
+    label: "StepFun 账号登录（Studio）",
+    async authorize(_inputs, context = {}) {
+      const signal = context.signal
+      // 先从本机 StepCode 登录里找一个能用的站点：国内站、国际站各试一次。
+      for (const siteId of ["cn", "global"]) {
+        const local = readLocalLogin(siteId)
+        if (!local) continue
+        try {
+          const login = await ensureFreshLogin(siteId, local.login, signal)
+          return {
+            url: "",
+            instructions: `已读取本机 StepCode 的${SITES[siteId].label}登录并验证通过。`,
+            method: "auto",
+            callback: async () => success(login, siteId, "local", local.uid),
+          }
+        } catch {
+          // 本机会话已失效，继续试另一个站点或走浏览器登录。
+        }
+      }
+      const flow = await initLogin("cn", signal)
+      return {
+        url: flow.authorizeUrl,
+        instructions: "在浏览器里用 StepFun 账号登录并确认这次登录，插件会自动完成。",
+        method: "auto",
+        callback: async (_code, callbackContext = {}) => {
+          const ready = await waitForLogin(flow, callbackContext.signal ?? signal)
+          const login = await ensureFreshLogin("cn", ready.login, callbackContext.signal ?? signal)
+          return success(login, "cn", "browser", ready.uid)
+        },
+      }
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 模型与额度
+// ---------------------------------------------------------------------------
+
+function modelRow(id, name, context, output, reasoning) {
+  return {
+    id,
+    name: name || id,
+    limit: { context, output },
+    reasoning,
+    tool_call: false,
+    modalities: { input: ["text"], output: ["text"] },
+    capabilities: {
+      reasoning,
+      toolcall: false,
+      attachment: false,
+      input: { text: true, image: false },
+      output: { text: true },
+    },
+  }
+}
+
+function staticRows() {
+  return Object.fromEntries(
+    STATIC_MODELS.map((m) => [m.id, modelRow(m.id, m.name, m.context, m.output, m.reasoning)]),
+  )
+}
+
+function rowFromStudioModel(model) {
+  const id = String(model?.model ?? "").trim()
+  if (!id) return undefined
+  const known = KNOWN_LIMITS[id] ?? {}
+  const maxCfg = Array.isArray(model?.config) ? model.config.find((entry) => entry?.key === "max_tokens") : undefined
+  const output = clamp(num(maxCfg?.max) ?? known.output ?? 64000, 1, 1000000)
+  const context = num(known.context) ?? 128000
+  return modelRow(id, typeof model?.display_name === "string" ? model.display_name : id, context, output, Boolean(model?.thinking))
+}
+
+function rateWindow(leftRate, resetValue, name, span) {
+  const left = num(leftRate)
+  if (left === undefined) return undefined
+  const reset = timeOf(resetValue)
+  if (!reset && left >= 0.999) return undefined
+  const window = { name, span, used: roundPct((1 - clamp(left, 0, 1)) * 100) }
+  if (reset) window.resetsAt = reset.toISOString()
+  return window
+}
+
+function usageOf(raw) {
+  if (!raw || typeof raw !== "object") return undefined
+  const prompt = clamp(num(raw.tokens_in) ?? 0, 0, Number.MAX_SAFE_INTEGER)
+  const completion = clamp(num(raw.tokens_out) ?? 0, 0, Number.MAX_SAFE_INTEGER)
+  const cached = clamp(num(raw.cached_tokens) ?? 0, 0, prompt)
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    prompt_tokens_details: { cached_tokens: cached },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI messages -> Studio 的单条 content + system_prompt
+// ---------------------------------------------------------------------------
+
+function textOfContent(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part
+        if (!part || typeof part !== "object") return ""
+        if ((part.type === "text" || part.type === "input_text") && typeof part.text === "string") return part.text
+        return ""
+      })
+      .filter((text) => text)
+      .join("\n")
+  }
+  return ""
+}
+
+function renderAssistant(message) {
+  let text = textOfContent(message.content)
+  if (Array.isArray(message.tool_calls)) {
+    for (const call of message.tool_calls) {
+      const name = call?.function?.name ?? call?.name ?? "tool"
+      const args = call?.function?.arguments ?? call?.arguments ?? ""
+      text += `${text ? "\n" : ""}[调用工具 ${name}] ${typeof args === "string" ? args : JSON.stringify(args)}`
+    }
+  }
+  return text
+}
+
+function buildPrompt(messages) {
+  const systemParts = []
+  const rest = []
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || typeof message !== "object") continue
+    const role = message.role
+    if (role === "system" || role === "developer") {
+      const text = textOfContent(message.content)
+      if (text) systemParts.push(text)
+      continue
+    }
+    rest.push(message)
+  }
+  const systemPrompt = systemParts.join("\n\n")
+  if (rest.length === 1 && rest[0].role === "user") {
+    return { systemPrompt, content: textOfContent(rest[0].content) }
+  }
+  const lines = []
+  for (const message of rest) {
+    const role = message.role
+    if (role === "assistant") {
+      lines.push(`Assistant:\n${renderAssistant(message)}`)
+    } else if (role === "tool") {
+      lines.push(`Tool (${message.name ?? message.tool_call_id ?? "result"}):\n${textOfContent(message.content)}`)
+    } else if (role === "user") {
+      lines.push(`User:\n${textOfContent(message.content)}`)
+    } else {
+      lines.push(`${role}:\n${textOfContent(message.content)}`)
+    }
+  }
+  return { systemPrompt, content: lines.join("\n\n") }
+}
+
+function mapEffort(value) {
+  if (typeof value !== "string") return undefined
+  const effort = value.trim().toLowerCase()
+  if (!effort) return undefined
+  if (effort === "minimal") return "low"
+  if (effort === "none" || effort === "off" || effort === "disabled") return undefined
+  if (["low", "medium", "high", "xhigh", "max"].includes(effort)) return effort
+  return undefined
+}
+
+function studioChatFromRequest(body) {
+  const modelId = String(body?.model ?? "").trim()
+  const { systemPrompt, content } = buildPrompt(body?.messages)
+  const config = {}
+  const temperature = num(body?.temperature)
+  if (temperature !== undefined) config.temperature = clamp(temperature, 0, 1)
+  const topP = num(body?.top_p)
+  if (topP !== undefined) config.top_p = clamp(topP, 0, 1)
+  const maxTokens = num(body?.max_completion_tokens) ?? num(body?.max_tokens)
+  if (maxTokens !== undefined) config.max_tokens = Math.trunc(clamp(maxTokens, 1, 64000))
+  const frequencyPenalty = num(body?.frequency_penalty)
+  if (frequencyPenalty !== undefined) config.frequency_penalty = clamp(frequencyPenalty, 0, 2)
+
+  const effortRaw =
+    typeof body?.reasoning_effort === "string"
+      ? body.reasoning_effort
+      : typeof body?.reasoning?.effort === "string"
+        ? body.reasoning.effort
+        : undefined
+  const effort = mapEffort(effortRaw)
+  if (effort) {
+    config.thinking = true
+    config.effort = effort
+  } else if (typeof effortRaw === "string" && ["none", "off", "disabled"].includes(effortRaw.trim().toLowerCase())) {
+    config.thinking = false
+  }
+
+  return {
+    modelId,
+    systemPrompt,
+    content,
+    chat: {
+      model: { model_id: modelId, ...(Object.keys(config).length ? { config } : {}) },
+      content,
+      asset_ids: [],
+      ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
+      enable_web_search: false,
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Studio SSE -> OpenAI 响应
+// ---------------------------------------------------------------------------
+
+function parseSseLine(line) {
+  if (typeof line !== "string") return undefined
+  const trimmed = line.replace(/\r$/, "")
+  if (!trimmed.startsWith("data:")) return undefined
+  const data = trimmed.slice(5).trim()
+  if (!data || data === "[DONE]") return undefined
+  try {
+    const parsed = JSON.parse(data)
+    return parsed && typeof parsed === "object" ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function eventOf(raw) {
+  if (!raw || typeof raw !== "object") return {}
+  const type = typeof raw.type === "string" ? raw.type : ""
+  const data = raw.data && typeof raw.data === "object" ? raw.data : raw
+  return { type, data }
+}
+
+async function* readEvents(upstream, signal) {
+  const reader = upstream.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  try {
+    while (true) {
+      if (signal?.aborted) throw signal.reason ?? new Error("请求已取消")
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let newline
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline)
+        buffer = buffer.slice(newline + 1)
+        const parsed = parseSseLine(line)
+        if (parsed) yield eventOf(parsed)
+      }
+    }
+    const tail = parseSseLine(buffer)
+    if (tail) yield eventOf(tail)
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {}
+  }
+}
+
+function finishReasonOf(status) {
+  switch (status) {
+    case "MESSAGE_STATUS_CENSORED":
+      return "content_filter"
+    case "MESSAGE_STATUS_SUCCESS":
+    case "MESSAGE_STATUS_PARTIAL":
+    case "MESSAGE_STATUS_CANCELLED":
+      return "stop"
+    case "MESSAGE_STATUS_FAILED":
+      return "stop"
+    default:
+      return "stop"
+  }
+}
+
+function openAiErrorResponse(status, message, code) {
+  const type =
+    status === 401
+      ? "authentication_error"
+      : status === 429
+        ? "rate_limit_error"
+        : status === 400
+          ? "invalid_request_error"
+          : "api_error"
+  return new Response(JSON.stringify({ error: { message, type, ...(code ? { code } : {}) } }), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  })
+}
+
+function studioErrorStatus(error, body) {
+  const code = String(error?.bizCode ?? body?.biz_code ?? "")
+  if (error?.httpStatus) return error.httpStatus
+  if (code === "STUDIO_QUOTA_EXCEEDED" || code === "RATE_LIMIT_EXCEEDED") return 429
+  if (code === "CONTEXT_LENGTH_EXCEEDED") return 400
+  if (code === "CENSORED") return 400
+  return 502
+}
+
+function studioErrorMessage(body, fallback) {
+  if (body && typeof body === "object") {
+    if (typeof body.message === "string" && body.message) return body.message
+    if (typeof body.error?.message === "string" && body.error.message) return body.error.message
+    if (typeof body.msg === "string" && body.msg) return body.msg
+  }
+  return fallback
+}
+
+function cleanupConversation(auth, cid, messageId, aborted) {
+  if (!cid) return
+  void (async () => {
+    const timeout = () => AbortSignal.timeout(5000)
+    if (aborted && messageId) {
+      try {
+        await callStudio(auth, "StopRun", { message_id: String(messageId) }, timeout())
+      } catch {}
+    }
+    try {
+      await callStudio(auth, "DeleteConversation", { conversation_id: String(cid) }, timeout())
+    } catch {}
+  })()
+}
+
+function createOpenAIStream({ auth, upstream, modelName, cid, signal }) {
+  const encoder = new TextEncoder()
+  const id = `chatcmpl-${randomBytes(12).toString("hex")}`
+  const created = Math.floor(Date.now() / 1000)
+  let messageId
+  let finalStatus
+  let usage
+  let cancelled = false
+  let cleaned = false
+  let reader
+
+  const cleanup = (aborted) => {
+    if (cleaned) return
+    cleaned = true
+    cleanupConversation(auth, cid, messageId, aborted)
+  }
+
+  return new ReadableStream(
+    {
+      async start(controller) {
+        const send = (obj) => {
+          if (!cancelled) controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
+        }
+        const chunk = (delta, finishReason = null) =>
+          send({
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model: modelName,
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+          })
+        try {
+          chunk({ role: "assistant", content: "" })
+          reader = upstream.body.getReader()
+          const decoder = new TextDecoder()
+          let buffer = ""
+          let done = false
+          while (!done && !cancelled) {
+            const read = await reader.read()
+            if (read.done) break
+            buffer += decoder.decode(read.value, { stream: true })
+            let newline
+            while ((newline = buffer.indexOf("\n")) >= 0 && !done) {
+              const line = buffer.slice(0, newline)
+              buffer = buffer.slice(newline + 1)
+              const raw = parseSseLine(line)
+              if (!raw) continue
+              const { type, data } = eventOf(raw)
+              if (type === "message_start") {
+                messageId = data.message_id ?? messageId
+              } else if (type === "reasoning_delta" && typeof data.delta === "string" && data.delta) {
+                chunk({ reasoning_content: data.delta })
+              } else if (type === "text_delta" && typeof data.delta === "string" && data.delta) {
+                chunk({ content: data.delta })
+              } else if (type === "final") {
+                usage = usageOf(data.usage)
+              } else if (type === "error") {
+                send({
+                  error: {
+                    message: String(data.message ?? data.error ?? "StepFun Studio 返回了错误"),
+                    type: "api_error",
+                  },
+                })
+                done = true
+              } else if (type === "done") {
+                finalStatus = data.final_status
+                done = true
+              }
+            }
+          }
+          if (!cancelled) {
+            chunk({}, finishReasonOf(finalStatus))
+            if (usage) {
+              send({
+                id,
+                object: "chat.completion.chunk",
+                created,
+                model: modelName,
+                choices: [],
+                usage,
+              })
+            }
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+            try {
+              controller.close()
+            } catch {}
+          }
+        } catch (error) {
+          if (!cancelled) {
+            try {
+              send({
+                error: { message: error?.message ?? "StepFun Studio 流中断", type: "api_error" },
+              })
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+              controller.close()
+            } catch {}
+          }
+        } finally {
+          if (reader) {
+            try {
+              await reader.cancel()
+            } catch {}
+          }
+          cleanup(cancelled || Boolean(signal?.aborted))
+        }
+      },
+      cancel() {
+        cancelled = true
+        if (reader) {
+          try {
+            reader.cancel().catch(() => {})
+          } catch {}
+        }
+        cleanup(true)
+      },
+    },
+    { highWaterMark: 1 },
+  )
+}
+
+async function openStudioStream(auth, payload, signal) {
+  const makeFetch = (siteId, login) => {
+    const site = SITES[siteId]
+    return fetchImpl(`${site.studio}${STREAM_PATH}`, {
+      method: "POST",
+      headers: { ...studioHeaders(siteId, login), accept: "text/event-stream" },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal,
+    })
+  }
+  const siteId = siteOf(auth)
+  const login = loginStateOf(auth)
+  if (!login) throw Object.assign(new Error("还没有登录 StepFun Studio"), { signIn: "expired" })
+  if (failedLogins.get(auth?.key) === loginSignature(login)) {
+    throw Object.assign(new Error("StepFun Studio 登录已过期，请重新登录"), { signIn: "expired" })
+  }
+  let response = await makeFetch(siteId, login)
+  if (response.status === 401) {
+    try {
+      await response.body?.cancel()
+    } catch {}
+    let fresh
+    try {
+      fresh = await refreshLogin(siteId, login, signal)
+    } catch (error) {
+      failedLogins.set(auth?.key, loginSignature(login))
+      throw Object.assign(new Error(`StepFun Studio 登录续期失败：${error?.message ?? error}`), {
+        signIn: "expired",
+      })
+    }
+    response = await makeFetch(siteId, fresh)
+    if (response.status !== 401) {
+      failedLogins.delete(auth?.key)
+      await persistLogin(auth, fresh).catch(() => undefined)
+    }
+  }
+  return response
+}
+
+async function chatCompletions(auth, body, signal) {
+  const modelId = String(body?.model ?? "").trim()
+  if (!modelId) return openAiErrorResponse(400, "缺少 model", "invalid_model")
+  const payload = studioChatFromRequest(body)
+  if (!payload.content.trim()) return openAiErrorResponse(400, "messages 里没有可发送的文本", "empty_prompt")
+
+  // 1. 建一个临时 Studio 会话
+  let cid
+  try {
+    const created = await callStudio(auth, "CreateConversation", { type: 1 }, signal)
+    cid = created?.conversation?.conversation_id ?? created?.conversation?.conversationId
+    if (!cid) return openAiErrorResponse(502, "StepFun Studio 没有返回会话编号", "studio_no_conversation")
+    cid = String(cid)
+  } catch (error) {
+    if (error?.signIn === "expired" || error?.httpStatus === 401) {
+      return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
+    }
+    return openAiErrorResponse(error?.httpStatus ?? 502, error?.message ?? "StepFun Studio 建会话失败", error?.bizCode)
+  }
+
+  // 2. 发起 Studio 聊天流
+  let upstream
+  try {
+    upstream = await openStudioStream(
+      auth,
+      { conversation_id: cid, kind: "chat", chat: payload.chat },
+      signal ? AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]) : AbortSignal.timeout(STREAM_TIMEOUT_MS),
+    )
+  } catch (error) {
+    cleanupConversation(auth, cid, undefined, true)
+    if (error?.signIn === "expired") {
+      return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
+    }
+    return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
+  }
+
+  if (!upstream.ok) {
+    const errorBody = await readJson(upstream).catch(() => undefined)
+    cleanupConversation(auth, cid, undefined, true)
+    const code = errorBody?.biz_code || errorBody?.code
+    const status = studioErrorStatus(undefined, errorBody)
+    const message = studioErrorMessage(errorBody, `StepFun Studio 返回 HTTP ${upstream.status}`)
+    return openAiErrorResponse(status === 200 ? 502 : status, message, typeof code === "string" ? code : undefined)
+  }
+  if (!upstream.body) {
+    cleanupConversation(auth, cid, undefined, true)
+    return openAiErrorResponse(502, "StepFun Studio 没有返回响应体", "studio_empty")
+  }
+
+  // 3a. 非流式：把 SSE 收集成一条完成的 chat.completion
+  if (body?.stream !== true) {
+    const id = `chatcmpl-${randomBytes(12).toString("hex")}`
+    const created = Math.floor(Date.now() / 1000)
+    let text = ""
+    let reasoning = ""
+    let finalStatus
+    let usage
+    let messageId
+    try {
+      for await (const { type, data } of readEvents(upstream, signal)) {
+        if (type === "message_start") messageId = data.message_id
+        else if (type === "reasoning_delta" && typeof data.delta === "string") reasoning += data.delta
+        else if (type === "text_delta" && typeof data.delta === "string") text += data.delta
+        else if (type === "final") usage = usageOf(data.usage)
+        else if (type === "error") throw new Error(String(data.message ?? data.error ?? "StepFun Studio 返回了错误"))
+        else if (type === "done") {
+          finalStatus = data.final_status
+          break
+        }
+      }
+    } catch (error) {
+      cleanupConversation(auth, cid, messageId, true)
+      return openAiErrorResponse(502, error?.message ?? "StepFun Studio 流中断", "studio_stream_error")
+    }
+    cleanupConversation(auth, cid, messageId, false)
+    const message = { role: "assistant", content: text }
+    if (reasoning) message.reasoning_content = reasoning
+    return new Response(
+      JSON.stringify({
+        id,
+        object: "chat.completion",
+        created,
+        model: modelId,
+        choices: [{ index: 0, message, finish_reason: finishReasonOf(finalStatus) }],
+        usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      }),
+      { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
+    )
+  }
+
+  // 3b. 流式：转成 OpenAI chat.completion.chunk SSE
+  return new Response(createOpenAIStream({ auth, upstream, modelName: modelId, cid, signal }), {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+    },
+  })
+}
+
+function makeFetch(auth) {
+  return async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input?.url ?? ""
+    const method = String(init?.method ?? input?.method ?? "GET").toUpperCase()
+    try {
+      if (method === "POST" && url.endsWith("/chat/completions")) {
+        const rawBody = typeof init.body === "string" ? init.body : await new Response(init.body).text()
+        const body = rawBody ? JSON.parse(rawBody) : {}
+        return await chatCompletions(auth, body, init.signal)
+      }
+      return new Response(
+        JSON.stringify({ error: { message: "stepfun-studio 插件不提供这个端点", type: "invalid_request_error" } }),
+        { status: 404, headers: { "content-type": "application/json; charset=utf-8" } },
+      )
+    } catch (error) {
+      return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 插件
+// ---------------------------------------------------------------------------
+
+let client
+
+export function createPlugin(input = {}) {
+  client = input?.client
+
+  return {
+    config: async (cfg) => {
+      cfg.provider ??= {}
+      cfg.provider[ID] ??= {
+        name: "StepFun Studio",
+        npm: "@ai-sdk/openai-compatible",
+        api: `${SITES.cn.studio}/v1`,
+        models: staticRows(),
+      }
+    },
+
+    auth: {
+      provider: ID,
+      methods: [oauthMethod()],
+      async loader(getAuth) {
+        const auth = await getAuth()
+        if (!auth?.metadata?.login) return {}
+        const site = SITES[siteOf(auth)]
+        return {
+          baseURL: `${site.studio}/v1`,
+          apiKey: auth.key || "studio",
+          headers: {},
+          fetch: makeFetch(auth),
+        }
+      },
+      async usage(getAuth, provider, options = {}) {
+        const auth = await getAuth()
+        if (!auth?.metadata?.login) return {}
+        const signal = options?.signal
+        try {
+          const rateLimit = await callStudio(auth, "QueryStudioRateLimit", {}, signal)
+          let plan = "StepFun Studio"
+          try {
+            const status = await callStudio(auth, "GetStepPlanStatus", {}, signal)
+            const name = status?.subscription?.name
+            if (typeof name === "string" && name.trim()) plan = `Step Plan ${name.trim()}`
+          } catch {}
+          const windows = []
+          const credit = rateLimit?.credit_rate_limit
+          const creditLeft = num(credit?.subscription_credit_left_rate)
+          if (creditLeft !== undefined) {
+            const window = {
+              name: "Studio 创作额度",
+              used: roundPct((1 - clamp(creditLeft, 0, 1)) * 100),
+            }
+            const reset = timeOf(credit?.subscription_Credit_reset_time)
+            if (reset) window.resetsAt = reset.toISOString()
+            windows.push(window)
+          }
+          const five = rateWindow(
+            rateLimit?.five_hour_usage_left_rate,
+            rateLimit?.five_hour_usage_reset_time,
+            "5 hours",
+            5 * 3600,
+          )
+          if (five) windows.push(five)
+          const week = rateWindow(
+            rateLimit?.weekly_usage_left_rate,
+            rateLimit?.weekly_usage_reset_time,
+            "7 days",
+            7 * 24 * 3600,
+          )
+          if (week) windows.push(week)
+          const free = num(rateLimit?.free_rate)
+          if (free !== undefined) {
+            windows.push({ name: "Studio 免费额度", used: roundPct((1 - clamp(free, 0, 1)) * 100) })
+          }
+          return { plan, windows }
+        } catch (error) {
+          if (error?.signIn === "expired" || error?.httpStatus === 401) {
+            return { error: "StepFun Studio 登录已过期，请重新登录", signIn: "expired", windows: [] }
+          }
+          return { error: error?.message ?? "StepFun Studio 额度读取失败", windows: [] }
+        }
+      },
+    },
+
+    provider: {
+      id: ID,
+      async models(provider, { auth, signal } = {}) {
+        if (!auth?.metadata?.login) return provider?.models ?? staticRows()
+        try {
+          const config = await callStudio(auth, "GetStudioPlaygroundConfig", {}, signal)
+          const list = Array.isArray(config?.chat?.models) ? config.chat.models : []
+          if (!list.length) return provider?.models ?? staticRows()
+          const rows = {}
+          for (const model of list) {
+            const row = rowFromStudioModel(model)
+            if (row?.id) rows[row.id] = row
+          }
+          return Object.keys(rows).length ? rows : provider?.models ?? staticRows()
+        } catch (error) {
+          if (error?.signIn === "expired" || error?.httpStatus === 401) {
+            throw Object.assign(new Error("StepFun Studio 登录已过期，请重新登录"), { signIn: "expired" })
+          }
+          return provider?.models ?? staticRows()
+        }
+      },
+    },
+  }
+}
+
+export const StepFunStudioPlugin = async (input = {}) => createPlugin({ client: input?.client })
+
+export const _internal = {
+  createPlugin,
+  studioChatFromRequest,
+  buildPrompt,
+  rowFromStudioModel,
+  normalizeLogin,
+  usageOf,
+  parseSseLine,
+  staticRows,
+}
