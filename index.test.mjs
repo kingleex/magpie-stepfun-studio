@@ -149,3 +149,36 @@ test("buildPrompt renders previous tool calls and results", () => {
   assert.match(result.content, /<<<TOOL_CALL>>>\{"name":"Read","arguments":\{"file_path":"a.txt"\}\}<<<END_TOOL_CALL>>>/)
   assert.match(result.content, /Tool result \(Read\):\nhello from file/)
 })
+
+
+test("createToolCallStreamParser drops malformed blocks and stray end markers", () => {
+  const content = []
+  const calls = []
+  let malformed = 0
+  const parser = _internal.createToolCallStreamParser({
+    onContent: (text) => content.push(text),
+    onToolCall: (call) => calls.push(call),
+    onMalformed: () => malformed++,
+  })
+  parser.push("checking...\n")
+  parser.push('<<<TOOL_CALL>>>{"name":"Bash","arguments":{"command":"x"}...274 bytes truncated...garbage"]}<<<END_TOOL_CALL>>>\n')
+  parser.push('<<<TOOL_CALL>>>{"name":"Read","arguments":{"file_path":"a.txt"}}<<<END_TOOL_CALL>>>\n')
+  parser.push("<<<END_TOOL_CALL>>>\nall done")
+  parser.finish()
+  assert.equal(malformed, 1)
+  assert.deepEqual(calls, [{ name: "Read", arguments: '{"file_path":"a.txt"}' }])
+  const joined = content.join("")
+  assert.doesNotMatch(joined, /TOOL_CALL/)
+  assert.match(joined, /checking/)
+  assert.match(joined, /all done$/)
+})
+
+test("tool bridge prompt asks for one tool call per reply and no placeholders", () => {
+  const prompt = _internal.buildToolBridgePrompt(
+    [{ name: "Bash", description: "run", parameters: { type: "object", properties: {} } }],
+    "auto",
+  )
+  assert.match(prompt, /每次回复最多调用一个本地工具/)
+  assert.match(prompt, /multi_tool_use/)
+  assert.match(prompt, /bytes truncated/)
+})

@@ -705,68 +705,79 @@ function buildToolBridgePrompt(tools, toolChoice) {
     lines.push(`- ${tool.name}: ${tool.description || "(no description)"}`)
     lines.push(`  arguments JSON schema: ${JSON.stringify(tool.parameters)}`)
   }
-  lines.push("需要调用本地工具时，只输出一个或多个下面的块，严格按该格式（不要加代码块围栏，不要在块内加解释）：")
+  lines.push("需要调用本地工具时，只输出一个块，严格按下面格式（不要加代码块围栏，不要在块内加解释）：")
   lines.push('<<<TOOL_CALL>>>{"name":"<工具名>","arguments":{...}}<<<END_TOOL_CALL>>>')
   lines.push("规则：")
-  lines.push("1. 只能使用上面列出的本地工具；arguments 必须是符合该工具 schema 的合法 JSON 对象。")
-  lines.push("2. 需要多个独立工具时可以输出多个块；不要臆造工具结果。")
-  lines.push("3. 不需要工具时，直接用纯文本回答，不要输出 TOOL_CALL 块。")
-  lines.push('4. 后续对话中的 "Tool result (<工具名>): ..." 是你上一轮工具调用的返回结果，据此继续完成任务。')
+  lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用。")
+  lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象，写成一行；字符串里的反斜杠和引号按 JSON 规则转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
+  lines.push("3. 只能使用上面列出的本地工具；不要臆造工具结果。")
+  lines.push("4. 不需要工具时，直接用纯文本回答，不要输出 TOOL_CALL 块。")
+  lines.push('5. 后续对话中的 "Tool result (<工具名>): ..." 是你上一轮工具调用的返回结果，据此继续完成任务。')
   const hint = toolChoiceHint(toolChoice)
-  if (hint) lines.push(`5. ${hint}`)
+  if (hint) lines.push(`6. ${hint}`)
   lines.push("[END TOOL BRIDGE]")
   return lines.join("\n")
 }
 
 // 流式解析 Studio 文本里的 <<<TOOL_CALL>>>...<<<END_TOOL_CALL>>> 块。
-function createToolCallStreamParser({ onContent, onToolCall }) {
+function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
   let mode = "text"
   let pending = ""
   let callBuf = ""
   let closed = false
+  let malformed = 0
 
   const emitContent = (text) => {
     if (text) onContent(text)
   }
   const emitCall = (raw) => {
     const call = parseToolCallBlock(raw)
-    if (call) onToolCall(call)
-    else if (raw.trim()) emitContent(`${TOOL_CALL_START}${raw}${TOOL_CALL_END}`)
+    if (call) {
+      onToolCall(call)
+      return
+    }
+    malformed += 1
+    if (onMalformed) onMalformed(raw)
+  }
+  const longestHold = (text, markers) => {
+    let hold = 0
+    const max = Math.min(Math.max(...markers.map((m) => m.length)) - 1, text.length)
+    for (let k = max; k >= 1; k--) {
+      const suffix = text.slice(-k)
+      if (markers.some((m) => m.startsWith(suffix))) {
+        hold = k
+        break
+      }
+    }
+    return hold
   }
   const drain = () => {
     while (true) {
       if (mode === "text") {
-        const idx = pending.indexOf(TOOL_CALL_START)
-        if (idx === -1) {
-          let hold = 0
-          const max = Math.min(TOOL_CALL_START.length - 1, pending.length)
-          for (let k = max; k >= 1; k--) {
-            if (TOOL_CALL_START.startsWith(pending.slice(-k))) {
-              hold = k
-              break
-            }
-          }
+        const sIdx = pending.indexOf(TOOL_CALL_START)
+        const eIdx = pending.indexOf(TOOL_CALL_END)
+        // 多余的 END 标记（模型多写或错位）直接丢掉，不能当正文显示。
+        if (eIdx !== -1 && (sIdx === -1 || eIdx < sIdx)) {
+          if (eIdx > 0) emitContent(pending.slice(0, eIdx))
+          pending = pending.slice(eIdx + TOOL_CALL_END.length)
+          continue
+        }
+        if (sIdx === -1) {
+          const hold = longestHold(pending, [TOOL_CALL_START, TOOL_CALL_END])
           if (pending.length > hold) {
             emitContent(pending.slice(0, pending.length - hold))
             pending = pending.slice(pending.length - hold)
           }
           return
         }
-        if (idx > 0) emitContent(pending.slice(0, idx))
-        pending = pending.slice(idx + TOOL_CALL_START.length)
+        if (sIdx > 0) emitContent(pending.slice(0, sIdx))
+        pending = pending.slice(sIdx + TOOL_CALL_START.length)
         mode = "call"
         callBuf = ""
       } else {
         const idx = pending.indexOf(TOOL_CALL_END)
         if (idx === -1) {
-          let hold = 0
-          const max = Math.min(TOOL_CALL_END.length - 1, pending.length)
-          for (let k = max; k >= 1; k--) {
-            if (TOOL_CALL_END.startsWith(pending.slice(-k))) {
-              hold = k
-              break
-            }
-          }
+          const hold = longestHold(pending, [TOOL_CALL_END])
           if (pending.length > hold) {
             callBuf += pending.slice(0, pending.length - hold)
             pending = pending.slice(pending.length - hold)
@@ -796,14 +807,17 @@ function createToolCallStreamParser({ onContent, onToolCall }) {
         const raw = callBuf + pending
         callBuf = ""
         pending = ""
-        const call = parseToolCallBlock(raw)
-        if (call) onToolCall(call)
-        else if (raw.trim()) emitContent(`${TOOL_CALL_START}${raw}`)
+        emitCall(raw)
       } else if (pending) {
-        const rest = pending
+        let rest = pending
         pending = ""
+        const hold = longestHold(rest, [TOOL_CALL_START, TOOL_CALL_END])
+        if (hold > 0) rest = rest.slice(0, rest.length - hold)
         emitContent(rest)
       }
+    },
+    malformedCount() {
+      return malformed
     },
   }
 }
