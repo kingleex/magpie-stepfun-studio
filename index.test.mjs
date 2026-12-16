@@ -241,6 +241,25 @@ test("parser reads fenced JSON tool calls", () => {
   assert.equal(JSON.parse(calls[0].arguments).command, "echo hi\necho bye")
 })
 
+test("parser converts Studio XML-style tool calls and hides the raw markup", () => {
+  const content = []
+  const calls = []
+  const parser = _internal.createToolCallStreamParser({
+    onContent: (text) => content.push(text),
+    onToolCall: (call) => calls.push(call),
+    localToolNames: ["Skill"],
+  })
+  parser.push("准备一下。\n<tool_call_24b82c79>\n<function=name>\nSkill\n</parameter>\n<parameter=arguments>\n")
+  parser.push('{"skill": "meegle", "args": "查询长护险两个 Bug"}\n</parameter>\n</function>\n</tool_call_24b82c79>\n')
+  parser.push("done")
+  parser.finish()
+  assert.deepEqual(calls, [{ name: "Skill", arguments: '{"skill":"meegle","args":"查询长护险两个 Bug"}' }])
+  const joined = content.join("")
+  assert.match(joined, /准备一下。/)
+  assert.match(joined, /done$/)
+  assert.doesNotMatch(joined, /tool_call_|function=|parameter/)
+})
+
 test("tool bridge prompt asks for one JSON tool per reply and forbids XML markers", () => {
   const prompt = _internal.buildToolBridgePrompt(
     [{ name: "Bash", description: "run", parameters: { type: "object", properties: {} } }],

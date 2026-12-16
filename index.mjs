@@ -904,6 +904,31 @@ function parseToolCallBlock(raw, localTools) {
   return callFromObject(tryParseJsonLoose(text), localTools)
 }
 
+const XML_TOOL_START_RE = /<tool_call_([0-9a-z]+)>/i
+
+// Studio 的 Step 模型偶尔会吐出它训练里的 XML 风格工具调用（比如
+// <tool_call_24b82c79><function=name>Skill</parameter><parameter=arguments>{...}
+// </parameter></function></tool_call_24b82c79>）。把它也解析成 tool_calls，
+// 避免原文出现在聊天里。
+function parseXmlToolCall(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return undefined
+  let name = ""
+  const fnMatch = raw.match(/<function[^>\n]*>\s*([^\n<]+?)\s*(?:<|$)/i)
+  if (fnMatch) name = fnMatch[1].trim().split(/\s+/)[0]
+  if (!name) {
+    const nameMatch = raw.match(/<parameter[^>\n]*name[^>\n]*>\s*([^\n<]+?)\s*</i)
+    if (nameMatch) name = nameMatch[1].trim().split(/\s+/)[0]
+  }
+  if (!name) return undefined
+  let args = {}
+  const argMatch = raw.match(/<parameter[^>\n]*arguments[^>\n]*>\s*([\s\S]*?)\s*</i)
+  if (argMatch) {
+    const parsed = tryParseJsonLoose(argMatch[1])
+    if (parsed !== undefined) args = parsed
+  }
+  return { name, arguments: JSON.stringify(args ?? {}) }
+}
+
 function looksLikeToolJson(text, localTools) {
   if (typeof text !== "string") return false
   if (!/"(?:name|tool|tool_name)"\s*:/.test(text)) return false
@@ -921,6 +946,8 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
   let mode = "text"
   let pending = ""
   let markerBuf = ""
+  let xmlId = ""
+  let xmlBuf = ""
   let jsonBuf = ""
   let depth = 0
   let inString = false
@@ -961,11 +988,13 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
       if (mode === "text") {
         const startMatch = TOOL_CALL_START_RE.exec(pending)
         const endMatch = TOOL_CALL_END_RE.exec(pending)
+        const xmlMatch = XML_TOOL_START_RE.exec(pending)
         const braceIdx = pending.indexOf("{")
         const fenceIdx = pending.indexOf("```")
         const candidates = []
         if (startMatch) candidates.push({ idx: startMatch.index, kind: "start", match: startMatch })
         if (endMatch) candidates.push({ idx: endMatch.index, kind: "end", match: endMatch })
+        if (xmlMatch) candidates.push({ idx: xmlMatch.index, kind: "xml", match: xmlMatch })
         if (braceIdx !== -1) candidates.push({ idx: braceIdx, kind: "json" })
         if (fenceIdx !== -1) candidates.push({ idx: fenceIdx, kind: "fence" })
         if (!candidates.length) {
@@ -992,6 +1021,13 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
           pending = pending.slice(first.idx + first.match[0].length)
           mode = "marker"
           markerBuf = ""
+          continue
+        }
+        if (first.kind === "xml") {
+          pending = pending.slice(first.idx + first.match[0].length)
+          mode = "xml"
+          xmlId = String(first.match[1] || "").toLowerCase()
+          xmlBuf = ""
           continue
         }
         if (first.kind === "json") {
@@ -1065,6 +1101,36 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         emitToolFromRaw(raw, false)
         continue
       }
+      if (mode === "xml") {
+        const lower = pending.toLowerCase()
+        const closeTag = `</tool_call_${xmlId}>`
+        const closeIdx = lower.indexOf(closeTag)
+        if (closeIdx === -1) {
+          let hold = 0
+          const max = Math.min(closeTag.length - 1, pending.length)
+          for (let k = max; k >= 1; k--) {
+            if (closeTag.startsWith(lower.slice(-k))) {
+              hold = k
+              break
+            }
+          }
+          if (pending.length > hold) {
+            xmlBuf += pending.slice(0, pending.length - hold)
+            pending = pending.slice(pending.length - hold)
+          }
+          return
+        }
+        xmlBuf += pending.slice(0, closeIdx)
+        pending = pending.slice(closeIdx + closeTag.length)
+        const rawXml = xmlBuf
+        xmlBuf = ""
+        xmlId = ""
+        mode = "text"
+        const call = parseXmlToolCall(rawXml)
+        if (call) onToolCall(call)
+        else failCall(rawXml)
+        continue
+      }
       // mode === "json": accumulate a balanced JSON object
       let consumed = 0
       let complete = false
@@ -1114,6 +1180,14 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         markerBuf = ""
         pending = ""
         emitToolFromRaw(raw, false)
+      } else if (mode === "xml") {
+        const rawXml = xmlBuf + pending
+        xmlBuf = ""
+        xmlId = ""
+        pending = ""
+        const call = parseXmlToolCall(rawXml)
+        if (call) onToolCall(call)
+        else failCall(rawXml)
       } else if (mode === "json") {
         const raw = jsonBuf + pending
         jsonBuf = ""
@@ -2007,4 +2081,5 @@ export const _internal = {
   estimateUsage,
   estimatePromptCache,
   rememberPrompt,
+  parseXmlToolCall,
 }
