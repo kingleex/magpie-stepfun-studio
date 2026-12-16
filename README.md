@@ -64,8 +64,8 @@ magpie quota stepfun-studio
 
 Studio 的接口本身不接收调用方传入的工具定义，插件用**提示词桥接**补上这一步：
 
-- 把请求里的 `tools` 定义写进 `system_prompt`，要求模型用 `<<<TOOL_CALL>>>{"name":"…","arguments":{…}}<<<END_TOOL_CALL>>>` 文本块调用本地工具；
-- 插件把文本块转成 OpenAI `tool_calls`，多轮 `tool` 结果会折回对话记录给模型继续；
+- 把请求里的 `tools` 定义写进 `system_prompt`，要求模型只输出一个 JSON 对象 `{"name":"…","arguments":{…}}` 调用本地工具；历史对话（含之前的工具调用与 `[TOOL RESULT: …]`）也放在 `system_prompt` 的参考区，`content` 只放最新用户消息或工具结果，模型不容易把历史标签当成自己要续写的内容；
+- 插件把 JSON 对象（也兼容旧 `<<<TOOL_CALL>>>` 标记和代码围栏）转成 OpenAI `tool_calls`，并做宽松解析：容许少写尖括号、加 `*` 等杂字符、Windows 路径里忘转义的单反斜杠、裸换行与代码围栏；
 - 如果模型绕过提示词直接用 Studio 原生 tool call 调 `Read`、`Bash` 等本地工具，插件会把这类原生调用事件也拦截下来转成 `tool_calls`，不等 Studio 的 `tool_unavailable`。
 
 这套桥接对 Claude Code 的 Read / Edit / Write / Bash / Glob 等工具实测可用。v0.2.1 起要求模型每次回复只调一个工具（避免并行多块时把 JSON 写坏）；模型偶尔写出损坏的 TOOL_CALL 块时，插件会丢弃该块，不再把 `<<<TOOL_CALL>>>` 原始标记当正文显示。v0.2.3 起标记解析兼容少写尖括号 / 加空格（如 `<<<TOOL_CALL>>`、`<<< TOOL_CALL >>>`）和代码围栏，并自动修复 Windows 路径里忘转义的单反斜杠（`E:\code\...`），提示词也要求 Windows 路径优先写正斜杠。但它是模拟出来的：

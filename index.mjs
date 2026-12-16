@@ -646,12 +646,12 @@ function toolCallBlock(name, args) {
     try {
       value = JSON.parse(value)
     } catch {
-      // 参数不是 JSON 时保留成对象包一层，保证 TOOL_CALL 块本身是合法 JSON。
+      // 参数不是 JSON 时保留成对象包一层，保证工具调用 JSON 本身合法。
       value = { raw: value }
     }
   }
   if (value === undefined || value === null) value = {}
-  return `${TOOL_CALL_START}${JSON.stringify({ name, arguments: value })}${TOOL_CALL_END}`
+  return JSON.stringify({ name, arguments: value })
 }
 
 function renderAssistant(message) {
@@ -664,6 +664,17 @@ function renderAssistant(message) {
     blocks.push(toolCallBlock(name, args))
   }
   return blocks.join("\n")
+}
+
+function historyLine(message, toolNames) {
+  const role = message.role
+  if (role === "assistant") return `[ASSISTANT]\n${renderAssistant(message)}`
+  if (role === "tool") {
+    const name = message.name ?? toolNames.get(message.tool_call_id) ?? message.tool_call_id ?? "tool"
+    return `[TOOL RESULT: ${name}]\n${textOfContent(message.content)}`
+  }
+  if (role === "user") return `[USER]\n${textOfContent(message.content)}`
+  return `[${String(role).toUpperCase()}]\n${textOfContent(message.content)}`
 }
 
 function buildPrompt(messages) {
@@ -688,25 +699,22 @@ function buildPrompt(messages) {
     rest.push(message)
   }
   const systemPrompt = systemParts.join("\n\n")
-  if (rest.length === 1 && rest[0].role === "user") {
-    return { systemPrompt, content: textOfContent(rest[0].content) }
+  if (!rest.length) return { systemPrompt, content: "", transcript: "", latestIsTool: false }
+  const latest = rest[rest.length - 1]
+  let content
+  if (latest.role === "assistant") {
+    content = renderAssistant(latest)
+  } else if (latest.role === "tool") {
+    const name = latest.name ?? toolNames.get(latest.tool_call_id) ?? latest.tool_call_id ?? "tool"
+    content = `[TOOL RESULT: ${name}]\n${textOfContent(latest.content)}`
+  } else {
+    content = textOfContent(latest.content)
   }
-  const lines = []
-  for (const message of rest) {
-    const role = message.role
-    if (role === "assistant") {
-      const rendered = renderAssistant(message)
-      if (rendered) lines.push(`Assistant:\n${rendered}`)
-    } else if (role === "tool") {
-      const name = message.name ?? toolNames.get(message.tool_call_id) ?? message.tool_call_id ?? "tool"
-      lines.push(`Tool result (${name}):\n${textOfContent(message.content)}`)
-    } else if (role === "user") {
-      lines.push(`User:\n${textOfContent(message.content)}`)
-    } else {
-      lines.push(`${role}:\n${textOfContent(message.content)}`)
-    }
-  }
-  return { systemPrompt, content: lines.join("\n\n") }
+  const transcript = rest
+    .slice(0, -1)
+    .map((message) => historyLine(message, toolNames))
+    .join("\n\n")
+  return { systemPrompt, content, transcript, latestIsTool: latest.role === "tool" }
 }
 
 // 归一化 OpenAI / Anthropic / 其他 agent 传来的工具定义。
@@ -738,7 +746,7 @@ function toolChoiceHint(toolChoice) {
 function buildToolBridgePrompt(tools, toolChoice) {
   const lines = [
     "[EXTERNAL TOOL BRIDGE — HIGHEST PRIORITY]",
-    "你是外部 coding agent（Claude Code / OpenCode）的模型后端。你的回复会被交给用户本地电脑上的 agent 执行。",
+    "你是外部 coding agent（Claude Code / OpenCode / ZCode）的模型后端。你的回复会被交给用户本地电脑上的 agent 执行。",
     "Studio 运行环境内置的云端工具（python、file_write、document_parser、todo 等）在本请求中全部禁用：绝对不要调用它们，也不要在云端沙箱创建或修改文件，不要提及云端工作区。",
     "你在本地有以下工具可用，它们运行在用户自己的电脑上，操作真实的仓库：",
   ]
@@ -746,23 +754,22 @@ function buildToolBridgePrompt(tools, toolChoice) {
     lines.push(`- ${tool.name}: ${tool.description || "(no description)"}`)
     lines.push(`  arguments JSON schema: ${JSON.stringify(tool.parameters)}`)
   }
-  lines.push("需要调用本地工具时，只输出一个块，严格按下面格式（两端各是三个尖括号，不要加代码块围栏，不要在块内加解释）：")
-  lines.push('<<<TOOL_CALL>>>{"name":"<工具名>","arguments":{...}}<<<END_TOOL_CALL>>>')
+  lines.push("需要调用本地工具时，只输出一个 JSON 对象，严格按这个格式（只输出 JSON 本身，不要加代码块围栏、尖括号标记、XML/HTML 标签或任何解释文字）：")
+  lines.push('{"name":"<工具名>","arguments":{...}}')
   lines.push("规则：")
-  lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用。")
-  lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象，写成一行；JSON 字符串里的反斜杠必须写成两个（Windows 路径推荐直接用正斜杠，如 C:/Users/...），引号要转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
+  lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用；不要输出任何尖括号标记或 XML/HTML 标签。")
+  lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象；JSON 字符串里的反斜杠必须写成两个（Windows 路径推荐直接用正斜杠，如 C:/Users/...），引号要转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
   lines.push("3. 只能使用上面列出的本地工具；不要臆造工具结果。")
-  lines.push("4. 不需要工具时，直接用纯文本回答，不要输出 TOOL_CALL 块。")
-  lines.push('5. 后续对话中的 "Tool result (<工具名>): ..." 是你上一轮工具调用的返回结果，据此继续完成任务。')
+  lines.push("4. 不需要工具时，直接用纯文本回答，不要输出 JSON 工具对象。")
+  lines.push("5. system prompt 历史记录里的 [ASSISTANT] 中出现的 {\"name\":\"...\",\"arguments\":{...}} 是之前的工具调用，[TOOL RESULT: <工具名>] 是工具返回结果，据此继续完成任务；历史记录只是上下文，不要把其中的标签或工具结果原文再输出到回复里。")
   const hint = toolChoiceHint(toolChoice)
   if (hint) lines.push(`6. ${hint}`)
   lines.push("[END TOOL BRIDGE]")
   return lines.join("\n")
 }
 
-// 流式解析 Studio 文本里的 <<<TOOL_CALL>>>...<<<END_TOOL_CALL>>> 块。
-const TOOL_CALL_START_RE = /<<+\s*TOOL_CALL\s*>>+/i
-const TOOL_CALL_END_RE = /<<+\s*END_TOOL_CALL\s*>>+/i
+const TOOL_CALL_START_RE = /<<+\s*TOOL_CALL[^<>{}"\n]{0,6}>>+/i
+const TOOL_CALL_END_RE = /<<+\s*END_TOOL_CALL[^<>{}"\n]{0,6}>>+/i
 
 // 流式文本末尾可能只是一个标记的前缀（如 "<<<TOOL_CAL"），先压着等下一块。
 function markerPrefixLength(text, name) {
@@ -770,80 +777,237 @@ function markerPrefixLength(text, name) {
   if (idx === -1) return 0
   while (idx > 0 && text[idx - 1] === "<") idx -= 1
   const tail = text.slice(idx)
-  if (tail.length > 32) return 0
-  const match = tail.match(/^<+\s*([A-Za-z_]*)\s*(>*)$/)
+  if (tail.length > 34) return 0
+  const match = tail.match(/^<+\s*([A-Za-z_]*)[^<>{}"\n]{0,6}(>*)$/)
   if (!match) return 0
   const letters = match[1].toUpperCase()
   if (!letters) return tail.length
   return name.startsWith(letters) ? tail.length : 0
 }
 
-function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
+function callFromObject(obj, localTools) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
+  const fn = obj.function && typeof obj.function === "object" ? obj.function : obj
+  let name = fn.name ?? obj.name ?? obj.tool ?? obj.tool_name
+  if (typeof name !== "string" || !name.trim()) return undefined
+  name = name.trim().replace(/^functions\./i, "")
+  if (localTools && localTools.size) {
+    if (!localTools.has(name)) {
+      const found = [...localTools].find((tool) => tool.toLowerCase() === name.toLowerCase())
+      if (found) name = found
+      else return undefined
+    }
+  }
+  let args = fn.arguments ?? fn.parameters ?? obj.arguments ?? obj.args ?? obj.input ?? obj.parameters ?? {}
+  if (typeof args === "string") {
+    const parsed = tryParseJsonLoose(args)
+    args = parsed !== undefined ? JSON.stringify(parsed) : JSON.stringify({ raw: args })
+  } else {
+    args = JSON.stringify(args ?? {})
+  }
+  return { name, arguments: args }
+}
+
+function parseToolCallBlock(raw, localTools) {
+  if (typeof raw !== "string") return undefined
+  const text = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim()
+  if (!text) return undefined
+  return callFromObject(tryParseJsonLoose(text), localTools)
+}
+
+function looksLikeToolJson(text, localTools) {
+  if (typeof text !== "string") return false
+  if (!/"(?:name|tool|tool_name)"\s*:/.test(text)) return false
+  if (/"(?:arguments|args|input|parameters)"\s*:/.test(text)) return true
+  if (/^\s*\{\s*"(?:name|tool|tool_name)"\s*:\s*"[^"]+"\s*\}\s*$/.test(text)) return true
+  if (!localTools || !localTools.size) return false
+  for (const name of localTools) {
+    if (text.includes(`"${name}"`)) return true
+  }
+  return false
+}
+
+function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localToolNames }) {
+  const localTools = new Set(Array.isArray(localToolNames) ? localToolNames : [])
   let mode = "text"
   let pending = ""
-  let callBuf = ""
+  let markerBuf = ""
+  let jsonBuf = ""
+  let depth = 0
+  let inString = false
+  let escaped = false
   let closed = false
   let malformed = 0
 
   const emitContent = (text) => {
     if (text) onContent(text)
   }
-  const emitCall = (raw) => {
-    const call = parseToolCallBlock(raw)
+  const failCall = (raw) => {
+    malformed += 1
+    if (onMalformed) onMalformed(raw)
+  }
+  const emitToolFromRaw = (raw, useLocalTools = true) => {
+    const call = parseToolCallBlock(raw, useLocalTools && localTools.size ? localTools : undefined)
+    if (call) {
+      onToolCall(call)
+      return true
+    }
+    failCall(raw)
+    return false
+  }
+  const handleJsonCandidate = (candidate) => {
+    const call = parseToolCallBlock(candidate, localTools.size ? localTools : undefined)
     if (call) {
       onToolCall(call)
       return
     }
-    malformed += 1
-    if (onMalformed) onMalformed(raw)
+    if (looksLikeToolJson(candidate, localTools)) {
+      failCall(candidate)
+      return
+    }
+    emitContent(candidate)
   }
   const drain = () => {
     while (true) {
       if (mode === "text") {
         const startMatch = TOOL_CALL_START_RE.exec(pending)
         const endMatch = TOOL_CALL_END_RE.exec(pending)
-        let chosen = null
-        let kind = null
-        if (startMatch && (!endMatch || startMatch.index <= endMatch.index)) {
-          chosen = startMatch
-          kind = "start"
-        } else if (endMatch) {
-          chosen = endMatch
-          kind = "end"
-        }
-        if (!chosen) {
-          const hold = Math.max(
+        const braceIdx = pending.indexOf("{")
+        const fenceIdx = pending.indexOf("```")
+        const candidates = []
+        if (startMatch) candidates.push({ idx: startMatch.index, kind: "start", match: startMatch })
+        if (endMatch) candidates.push({ idx: endMatch.index, kind: "end", match: endMatch })
+        if (braceIdx !== -1) candidates.push({ idx: braceIdx, kind: "json" })
+        if (fenceIdx !== -1) candidates.push({ idx: fenceIdx, kind: "fence" })
+        if (!candidates.length) {
+          let hold = Math.max(
             markerPrefixLength(pending, "TOOL_CALL"),
             markerPrefixLength(pending, "END_TOOL_CALL"),
           )
+          const backticks = /`{1,2}$/.exec(pending)
+          if (backticks) hold = Math.max(hold, backticks[0].length)
           if (pending.length > hold) {
             emitContent(pending.slice(0, pending.length - hold))
             pending = pending.slice(pending.length - hold)
           }
           return
         }
-        if (chosen.index > 0) emitContent(pending.slice(0, chosen.index))
-        pending = pending.slice(chosen.index + chosen[0].length)
-        if (kind === "end") continue
-        mode = "call"
-        callBuf = ""
-      } else {
+        candidates.sort((x, y) => x.idx - y.idx)
+        const first = candidates[0]
+        if (first.idx > 0) emitContent(pending.slice(0, first.idx))
+        if (first.kind === "end") {
+          pending = pending.slice(first.idx + first.match[0].length)
+          continue
+        }
+        if (first.kind === "start") {
+          pending = pending.slice(first.idx + first.match[0].length)
+          mode = "marker"
+          markerBuf = ""
+          continue
+        }
+        if (first.kind === "json") {
+          pending = pending.slice(first.idx)
+          mode = "json"
+          jsonBuf = ""
+          depth = 0
+          inString = false
+          escaped = false
+          continue
+        }
+        // fence: only buffer it when the first line looks like a JSON/marker tool block
+        const rest = pending.slice(first.idx + 3)
+        const lineEnd = rest.indexOf("\n")
+        const firstLine = lineEnd === -1 ? rest : rest.slice(0, lineEnd)
+        if (lineEnd === -1 && rest.length < 32) {
+          // still waiting to see the opening fence line
+          return
+        }
+        const afterOpen = lineEnd === -1 ? rest : rest.slice(lineEnd + 1)
+        const afterTrim = afterOpen.replace(/^\s+/, "")
+        if (!afterTrim.startsWith("{") && !TOOL_CALL_START_RE.test(afterTrim)) {
+          // ordinary code block: emit the fence opener and carry on
+          emitContent(pending.slice(0, first.idx + 3))
+          pending = rest
+          continue
+        }
+        const closeIdx = pending.indexOf("```", first.idx + 3)
+        if (closeIdx === -1) {
+          // keep from the fence opener until it closes
+          const before = pending.slice(0, first.idx)
+          emitContent(before)
+          pending = pending.slice(first.idx)
+          return
+        }
+        const innerStart = first.idx + 3 + (lineEnd === -1 ? 0 : lineEnd + 1)
+        const inner = pending.slice(innerStart, closeIdx)
+        const closeEnd = closeIdx + 3
+        const fenceText = pending.slice(first.idx, closeEnd)
+        const marker = TOOL_CALL_START_RE.exec(inner)
+        if (marker) {
+          const end = TOOL_CALL_END_RE.exec(inner.slice(marker.index + marker[0].length))
+          const raw = end
+            ? inner.slice(marker.index + marker[0].length, marker.index + marker[0].length + end.index)
+            : inner.slice(marker.index + marker[0].length)
+          emitToolFromRaw(raw, false)
+        } else {
+          const call = parseToolCallBlock(inner, localTools.size ? localTools : undefined)
+          if (call) onToolCall(call)
+          else if (looksLikeToolJson(inner, localTools)) failCall(inner)
+          else emitContent(fenceText)
+        }
+        pending = pending.slice(closeEnd)
+        continue
+      }
+      if (mode === "marker") {
         const endMatch = TOOL_CALL_END_RE.exec(pending)
         if (!endMatch) {
           const hold = markerPrefixLength(pending, "END_TOOL_CALL")
           if (pending.length > hold) {
-            callBuf += pending.slice(0, pending.length - hold)
+            markerBuf += pending.slice(0, pending.length - hold)
             pending = pending.slice(pending.length - hold)
           }
           return
         }
-        callBuf += pending.slice(0, endMatch.index)
+        markerBuf += pending.slice(0, endMatch.index)
         pending = pending.slice(endMatch.index + endMatch[0].length)
-        const raw = callBuf
-        callBuf = ""
+        const raw = markerBuf
+        markerBuf = ""
         mode = "text"
-        emitCall(raw)
+        emitToolFromRaw(raw, false)
+        continue
       }
+      // mode === "json": accumulate a balanced JSON object
+      let consumed = 0
+      let complete = false
+      while (consumed < pending.length) {
+        const ch = pending[consumed]
+        jsonBuf += ch
+        consumed += 1
+        if (inString) {
+          if (escaped) escaped = false
+          else if (ch === "\\") escaped = true
+          else if (ch === '"') inString = false
+        } else if (ch === '"') {
+          inString = true
+        } else if (ch === "{") {
+          depth += 1
+        } else if (ch === "}") {
+          depth -= 1
+          if (depth <= 0) {
+            complete = true
+            break
+          }
+        }
+      }
+      pending = pending.slice(consumed)
+      if (!complete) return
+      const candidate = jsonBuf
+      jsonBuf = ""
+      depth = 0
+      inString = false
+      escaped = false
+      mode = "text"
+      handleJsonCandidate(candidate)
     }
   }
 
@@ -856,11 +1020,16 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed }) {
     finish() {
       if (closed) return
       closed = true
-      if (mode === "call") {
-        const raw = callBuf + pending
-        callBuf = ""
+      if (mode === "marker") {
+        const raw = markerBuf + pending
+        markerBuf = ""
         pending = ""
-        emitCall(raw)
+        emitToolFromRaw(raw, false)
+      } else if (mode === "json") {
+        const raw = jsonBuf + pending
+        jsonBuf = ""
+        pending = ""
+        handleJsonCandidate(raw)
       } else if (pending) {
         let rest = pending
         pending = ""
@@ -950,30 +1119,6 @@ function tryParseJsonLoose(text) {
   return undefined
 }
 
-function parseToolCallBlock(raw) {
-  if (typeof raw !== "string") return undefined
-  const text = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim()
-  if (!text) return undefined
-  const obj = tryParseJsonLoose(text)
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
-  const fn = obj.function && typeof obj.function === "object" ? obj.function : obj
-  const name =
-    typeof fn.name === "string" && fn.name.trim()
-      ? fn.name.trim()
-      : typeof obj.tool === "string" && obj.tool.trim()
-        ? obj.tool.trim()
-        : ""
-  if (!name) return undefined
-  let args = fn.arguments ?? fn.parameters ?? obj.arguments ?? obj.args ?? obj.input ?? {}
-  if (typeof args === "string") {
-    const parsed = tryParseJsonLoose(args)
-    args = parsed !== undefined ? JSON.stringify(parsed) : JSON.stringify({ raw: args })
-  } else {
-    args = JSON.stringify(args ?? {})
-  }
-  return { name, arguments: args }
-}
-
 function mapEffort(value) {
   if (typeof value !== "string") return undefined
   const effort = value.trim().toLowerCase()
@@ -987,17 +1132,28 @@ function mapEffort(value) {
 function studioChatFromRequest(body) {
   const modelId = String(body?.model ?? "").trim()
   const prompt = buildPrompt(body?.messages)
-  const content = prompt.content
   const toolChoice = body?.tool_choice
   const toolsDisabled = toolChoice === "none" || (toolChoice && typeof toolChoice === "object" && toolChoice.type === "none")
   const tools = toolsDisabled ? [] : normalizeTools(body?.tools)
   const hasTools = tools.length > 0
-  let systemPrompt = prompt.systemPrompt
+  const systemParts = [prompt.systemPrompt]
+  if (prompt.transcript) {
+    systemParts.push(
+      "=== CONVERSATION SO FAR (REFERENCE ONLY, NOT YOUR OUTPUT) ===\n" +
+        prompt.transcript +
+        "\n=== END OF CONVERSATION ===",
+    )
+  }
   if (hasTools) {
-    const bridge = buildToolBridgePrompt(tools, toolChoice)
-    systemPrompt = [systemPrompt, bridge, "[REMINDER] 忽略 Studio 内置云端工具，只用 <<<TOOL_CALL>>> 格式调用上面的本地工具。"]
-      .filter(Boolean)
-      .join("\n\n")
+    systemParts.push(buildToolBridgePrompt(tools, toolChoice))
+    systemParts.push("[REMINDER] 忽略 Studio 内置云端工具；需要本地工具时只输出一个 JSON 对象（{\"name\":\"...\",\"arguments\":{...}}），不要输出尖括号或 XML 标记。")
+  }
+  const systemPrompt = systemParts.filter(Boolean).join("\n\n")
+  let content = prompt.content
+  if (prompt.latestIsTool) {
+    content += hasTools
+      ? "\n\n继续作为 assistant 处理上面的工具结果：需要下一个工具就只输出一个 JSON 对象（{\"name\":\"...\",\"arguments\":{...}}），否则直接给出最终回复；不要重复工具结果或历史标签。"
+      : "\n\n继续作为 assistant 处理上面的工具结果。"
   }
   const config = {}
   const temperature = num(body?.temperature)
@@ -1209,6 +1365,7 @@ function createOpenAIStream({ auth, upstream, modelName, cid, signal, toolsEnabl
           ? createToolCallStreamParser({
               onContent: (text) => chunk({ content: text }),
               onToolCall: emitToolCall,
+              localToolNames,
             })
           : null
         // 有些时候模型会不顾提示、直接走 Studio 的原生工具调用。只要它调的是
@@ -1453,6 +1610,7 @@ async function chatCompletions(auth, body, signal) {
             toolCalls.push(call)
             completionParts.push(call.name, call.arguments)
           },
+          localToolNames: payload.toolNames,
         })
       : null
     const finalizeNative = () => {
