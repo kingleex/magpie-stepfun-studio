@@ -700,7 +700,7 @@ function streamSseEnding(deltas, status) {
 
 function statefulFixture({ onStream } = {}) {
   const login = { accessToken: "a", refreshToken: "r", deviceId: "d", appId: "10300" }
-  const state = { createCount: 0, deleteCount: 0, streamBodies: [] }
+  const state = { createCount: 0, deleteCount: 0, stopCount: 0, streamBodies: [] }
   const fetchMock = async (url, init = {}) => {
     const u = String(url)
     if (u.includes("CreateConversation")) {
@@ -711,7 +711,10 @@ function statefulFixture({ onStream } = {}) {
       state.deleteCount += 1
       return jsonResponse({})
     }
-    if (u.includes("StopRun")) return jsonResponse({})
+    if (u.includes("StopRun")) {
+      state.stopCount += 1
+      return jsonResponse({})
+    }
     if (u.includes("/studio/stream")) {
       const body = JSON.parse(init.body)
       state.streamBodies.push(body)
@@ -746,7 +749,131 @@ function events(...items) {
   return items.map(([type, data]) => "data: " + JSON.stringify({ type, data })).join("\r\n\r\n")
 }
 
+// 实测 Studio 输出用满时，message_stop 与 done 两处仍可能回报 SUCCESS。
+function studioSuccessWithUsage(outputTokens, ...chunks) {
+  return new Response(events(
+    ["message_start", { message_id: "m1" }],
+    ...chunks,
+    ["message_stop", { status: "MESSAGE_STATUS_SUCCESS" }],
+    ["final", { usage: { tokens_in: "2064", tokens_out: String(outputTokens) } }],
+    ["done", { final_status: "MESSAGE_STATUS_SUCCESS" }],
+  ))
+}
+
 for (const stream of [false, true]) {
+  const toolRequest = { model: "step-5", messages: firstTurn, tools: [readTool], max_tokens: 128, stream }
+
+  test(`a capped SUCCESS reports length and is not reused (stream=${stream})`, async () => {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: (_, st) => st.streamBodies.length === 1 ? studioSuccessWithUsage(128, ["text_delta", { delta: "ok" }]) : undefined,
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const send = (messages) => callPluginFetch(login, fetchMock, {
+        model: "step-5", max_tokens: 512, max_completion_tokens: 128, messages, stream,
+      })
+      const res = await send(firstTurn)
+      assert.match(res.text, /"finish_reason":"length"/)
+      assert.match(res.text, /"content":"ok"/)
+      assert.match(res.text, /"completion_tokens":128/)
+      assert.equal(state.stopCount, 0)
+      assert.equal(state.deleteCount, 1)
+      await send(nextTurn)
+      assert.equal(state.createCount, 2)
+      assert.match(state.streamBodies[1].chat.content, /CONVERSATION SO FAR/)
+    })
+  })
+
+  test(`a capped empty response explains the budget without replay or StopRun (stream=${stream})`, async () => {
+    const { login, state, fetchMock } = statefulFixture({ onStream: () => studioSuccessWithUsage(64) })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, { model: "step-3.7-flash", messages: firstTurn, max_tokens: 64, stream })
+      assert.equal(res.status, stream ? 200 : 400)
+      assert.match(res.text, /studio_output_limit/)
+      assert.match(res.text, /invalid_request_error/)
+      assert.match(res.text, /64/)
+      assert.doesNotMatch(res.text, /"finish_reason":"stop"/)
+      assert.equal(state.streamBodies[0].chat.model.config.max_tokens, 64)
+      assert.equal(state.streamBodies.length, 1)
+      assert.equal(state.deleteCount, 1)
+      assert.equal(state.stopCount, 0)
+    })
+  })
+
+  test(`hitting the budget never completes a tool call, including a native call (stream=${stream})`, async () => {
+    for (const chunk of [
+      ["text_delta", { delta: '{"name":"Read","arguments":{"file_path":"a"}' }],
+      ["text_delta", { delta: '{"name":"Read","arguments":{"file_path":"a"}}' }],
+      ["tool_call_start", { block_index: 1, tool_name: "Read", arguments_json: '{"file_path":"a"}' }],
+    ]) {
+      const { login, state, fetchMock } = statefulFixture({ onStream: () => studioSuccessWithUsage(128, chunk) })
+      await withHooks({ fetch: fetchMock }, async () => {
+        const res = await callPluginFetch(login, fetchMock, toolRequest)
+        assert.match(res.text, /studio_output_limit/)
+        assert.doesNotMatch(res.text, /"tool_calls"/)
+        assert.equal(state.stopCount, 0)
+        assert.equal(state.deleteCount, 1)
+      })
+    }
+  })
+
+  test(`a native tool_unavailable event cannot override a reported output limit (stream=${stream})`, async () => {
+    const final = ["final", { usage: { tokens_out: 128 } }]
+    const unavailable = ["error", { code: "tool_unavailable" }]
+    for (const ending of [[final, unavailable], [unavailable, final], [unavailable, final, ["done", { final_status: "MESSAGE_STATUS_SUCCESS" }]]]) {
+      const { login, fetchMock } = statefulFixture({
+        onStream: () => new Response(events(
+          ["tool_call_start", { block_index: 1, tool_name: "Read", arguments_json: '{"file_path":"a"}' }],
+          ...ending,
+        )),
+      })
+      await withHooks({ fetch: fetchMock }, async () => {
+        const res = await callPluginFetch(login, fetchMock, toolRequest)
+        assert.match(res.text, /studio_output_limit/)
+        assert.doesNotMatch(res.text, /"tool_calls"/)
+      })
+    }
+  })
+
+  test(`an unclosed tool fence cannot leak a partial call as text (stream=${stream})`, async () => {
+    const { login, fetchMock } = statefulFixture({
+      onStream: () => studioSuccessWithUsage(128, ["text_delta", { delta: '```json\n{"name":"Read","arguments":{"file_path":"a' }]),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, toolRequest)
+      assert.match(res.text, /studio_output_limit/)
+      assert.doesNotMatch(res.text, /"tool_calls"|file_path|```/)
+    })
+  })
+
+  test(`an ordinary JSON value matching a tool name stays visible at the output limit (stream=${stream})`, async () => {
+    const text = '```json\n{"name":"Alice","permissions":["Read"]'
+    const { login, fetchMock } = statefulFixture({
+      onStream: () => studioSuccessWithUsage(128, ["text_delta", { delta: text }]),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, toolRequest)
+      assert.match(res.text, /"finish_reason":"length"/)
+      assert.ok(res.text.includes(JSON.stringify(text)))
+      assert.doesNotMatch(res.text, /"tool_calls"/)
+    })
+  })
+
+  test(`a finished native call is forwarded without stopping a completed run (stream=${stream})`, async () => {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: () => studioSuccessWithUsage(127,
+        ["tool_call_start", { block_index: 1, tool_name: "Read", arguments_json: "" }],
+        ["tool_call_delta", { block_index: 1, delta: '{"file_path":"a"}' }],
+        ["text_delta", { delta: "extra upstream text" }]),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, toolRequest)
+      assert.match(res.text, /"finish_reason":"tool_calls"/)
+      assert.doesNotMatch(res.text, /extra upstream text/)
+      assert.equal(state.stopCount, 0)
+      assert.equal(state.deleteCount, 1)
+    })
+  })
+
   test(`UTF-8 split across packets and a final line without newline survive (stream=${stream})`, async () => {
     const bytes = new TextEncoder().encode(events(
       ["text_delta", { delta: "你好🪶" }], ["final", { usage: { tokens_in: 4, tokens_out: 3 } }],

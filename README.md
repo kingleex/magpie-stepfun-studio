@@ -19,7 +19,7 @@ Studio 的「专属创作额度」（订阅套餐附带的 40%）只走 Studio �
 
 ## 安装与登录
 
-### 本地开发版 0.5.5
+### 本地开发版 0.5.6
 
 基于 [社区插件 0.5.4](https://github.com/magpie-community/plugins/tree/84097c255a8322f97da46c38643e2d8303bd3777/packages/stepfun-studio) 开发，沿用独立包名 `magpie-stepfun-studio`。两台电脑可使用同一份解压后的源码，各自在本机登录。不要复制账号凭据。
 
@@ -41,11 +41,10 @@ magpie plugin login stepfun-studio
 - **本插件（`stepfun-studio`）**：登进 StepFun Studio 网页会话（Oasis），调用 `studio.stepfun.com` 的 `/api/stdhttp/v1/studio/stream`，使用 Studio 的专属创作额度（套餐 40%）和 Studio 免费额度，并用提示词桥接模拟 Claude Code / OpenCode 的本地工具调用。
 - **StepCode 插件（`stepcode`）**：复用 StepCode 客户端登录，调用 StepCode / Step Plan 的 `/step_plan/v1` API，使用 StepCode 活动额度与 Step Plan 额度，走官方原生工具调用。
 
-登录成功后，magpie 的模型列表里会出现：
+模型列表来自当前账号的 Studio 配置，可能随站点和时间变化。此次实测账号返回了以下模型。
 
 ```text
 stepfun-studio/step-5
-stepfun-studio/step-5-preview
 stepfun-studio/step-3.7-flash
 stepfun-studio/step-3.5-flash-2603
 ```
@@ -102,9 +101,11 @@ Studio 单次请求体上限约 1 MiB，插件按 JSON 转义后的 UTF-8 字节
 
 ## 短回复与异常结束
 
-- 指定的输出上限不超过 128 tokens 且没有设置推理强度时，插件关闭思考，给正文留出空间。`max_completion_tokens` 优先于 `max_tokens`。显式的 `reasoning_effort` 或 `reasoning.effort` 仍然生效。
-- 上游只输出思考、未返回有效工具调用或连接提前结束时，插件分别报告 `studio_empty_reply`、`studio_invalid_tool_call` 或 `studio_incomplete_stream`。非流式请求返回 502，已经开始的流会发送错误事件和一次 `[DONE]`。插件不会为此自动重发生成请求。
-- 输出被截断且已有正文时，结束原因为 `length`。被过滤的回复使用 `content_filter`。这些轮次和中断的轮次不进入会话缓存，也不会发出本地工具调用。
+- 输出上限不超过 128 tokens 且没有设置推理强度时，插件请求 `thinking: false`。实测 Studio 仍可能用完预算却不返回正文。短回复可以先试 512 tokens，工具调用可以先试 1024 tokens。`max_completion_tokens` 优先于 `max_tokens`，显式的 `reasoning_effort` 或 `reasoning.effort` 仍然生效。
+- **0.5.6 的截断判断**。Studio 有时在输出用尽时仍返回 `MESSAGE_STATUS_SUCCESS`。插件会比对 `final` 事件中的实际输出用量和发给 Studio 的上限。达到上限就按可能截断处理，即使输出恰好完整也会采用这个保守判断。估算用量不参与判断。
+- 达到上限且已有正文时保留正文，返回 `finish_reason: length`。没有可用正文时报告 `studio_output_limit`，非流式返回 HTTP 400，已开始的流返回错误事件。插件不会自行放大预算或重发。被截断、被过滤和中断的轮次不进入会话缓存，也不会发出本地工具调用。
+- 其他空回复、无效的必选工具调用和连接提前结束分别报告 `studio_empty_reply`、`studio_invalid_tool_call` 和 `studio_incomplete_stream`。非流式请求返回 502，已开始的流会发送错误事件和一次 `[DONE]`。
+- 正常收到 `done` 后，丢弃会话只需请求删除。仍在生成时取消，插件会先尝试 `StopRun`。
 - 仅支持文本输入，图片和其他附件暂不转发。
 
 ## 原理与端点

@@ -60,6 +60,7 @@ const CLIENT = {
 }
 
 const REQUEST_TIMEOUT_MS = 30 * 1000
+const STUDIO_MAX_OUTPUT_TOKENS = 64000
 const STREAM_TIMEOUT_MS = 10 * 60 * 1000
 // Studio 的 /studio/stream 对请求体有 1 MiB 上限，超过会直接返回
 // 400 INVALID_REQUEST（"invalid request body"）。留 8 KiB 给会话编号和字段变化。
@@ -1082,10 +1083,9 @@ function looksLikeToolJson(text, localTools) {
   if (/"(?:arguments|args|input|parameters)"\s*:/.test(text)) return true
   if (/^\s*\{\s*"(?:name|tool|tool_name)"\s*:\s*"[^"]+"\s*\}\s*$/.test(text)) return true
   if (!localTools || !localTools.size) return false
-  for (const name of localTools) {
-    if (text.includes(`"${name}"`)) return true
-  }
-  return false
+  // 普通数据的其他字段也可能出现 "Read"，只检查工具名称字段。
+  const name = text.match(/"(?:name|tool|tool_name)"\s*:\s*"([^"\\]+)"/)?.[1]
+  return Boolean(name && localTools.has(name.replace(/^functions\./i, "")))
 }
 
 function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localToolNames }) {
@@ -1354,6 +1354,11 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
       } else if (pending) {
         let rest = pending
         pending = ""
+        // 代码围栏尚未闭合时只拦下明确的工具块，保留用户要求的普通代码。
+        if (rest.startsWith("```") && (looksLikeToolJson(rest, localTools) || TOOL_CALL_START_RE.test(rest))) {
+          failCall(rest)
+          return
+        }
         const hold = Math.max(
           markerPrefixLength(rest, "TOOL_CALL"),
           markerPrefixLength(rest, "END_TOOL_CALL"),
@@ -1776,7 +1781,7 @@ function studioChatFromRequest(body, options = {}) {
   const topP = num(body?.top_p)
   if (topP !== undefined) config.top_p = clamp(topP, 0, 1)
   const maxTokens = num(body?.max_completion_tokens) ?? num(body?.max_tokens)
-  if (maxTokens !== undefined) config.max_tokens = Math.trunc(clamp(maxTokens, 1, 64000))
+  if (maxTokens !== undefined) config.max_tokens = Math.trunc(clamp(maxTokens, 1, STUDIO_MAX_OUTPUT_TOKENS))
   const frequencyPenalty = num(body?.frequency_penalty)
   if (frequencyPenalty !== undefined) config.frequency_penalty = clamp(frequencyPenalty, 0, 2)
 
@@ -1892,19 +1897,19 @@ async function* readEvents(upstream, signal) {
   }
 }
 
-function replyError(code, message) {
-  return Object.assign(new Error(message), { studioCode: code })
+function replyError(code, message, status = 502) {
+  return Object.assign(new Error(message), { studioCode: code, studioStatus: status })
+}
+
+function openAiErrorType(status) {
+  if (status === 401) return "authentication_error"
+  if (status === 429) return "rate_limit_error"
+  if (status === 400) return "invalid_request_error"
+  return "api_error"
 }
 
 function openAiErrorResponse(status, message, code) {
-  const type =
-    status === 401
-      ? "authentication_error"
-      : status === 429
-        ? "rate_limit_error"
-        : status === 400
-          ? "invalid_request_error"
-          : "api_error"
+  const type = openAiErrorType(status)
   return new Response(JSON.stringify({ error: { message, type, ...(code ? { code } : {}) } }), {
     status,
     headers: { "content-type": "application/json; charset=utf-8" },
@@ -1970,7 +1975,7 @@ function nativeToolCalls(blocks) {
 }
 
 // 流式和非流式共享同一套结束判断。文字可以逐段转发，工具调用要等本轮确认完成。
-async function readStudioReply({ upstream, signal, payload, onDelta, onStart, promptText, cachedPromptTokens }) {
+async function readStudioReply({ upstream, signal, payload, onDelta, run, promptText, cachedPromptTokens }) {
   const message = { role: "assistant", content: "" }
   const tools = new Set(payload.toolNames)
   const native = new Map()
@@ -1989,7 +1994,7 @@ async function readStudioReply({ upstream, signal, payload, onDelta, onStart, pr
     for await (const { type, data } of readEvents(upstream, signal)) {
       signal?.throwIfAborted()
       if (type === "message_start") {
-        onStart(data.message_id)
+        run.messageId = data.message_id
       } else if (type === "tool_call_start" && tools.has(data.tool_name)) {
         native.set(data.block_index ?? native.size, {
           name: data.tool_name, args: typeof data.arguments_json === "string" ? data.arguments_json : "",
@@ -2006,9 +2011,10 @@ async function readStudioReply({ upstream, signal, payload, onDelta, onStart, pr
         if (!native.size || !/tool_unavailable/i.test(String(data.code ?? data.biz_code ?? "") + " " + description)) {
           throw replyError("studio_stream_error", description)
         }
+        // 延迟到 done 或流结束再派发，后面可能还有 final 用量或失败状态。
         intercepted = true
-        break
       } else if (type === "done") {
+        run.ended = true
         status = data.final_status
         intercepted = native.size > 0 && status === "MESSAGE_STATUS_SUCCESS"
         break
@@ -2024,8 +2030,13 @@ async function readStudioReply({ upstream, signal, payload, onDelta, onStart, pr
     throw replyError("studio_stream_error", streamInterruptedMessage(error, [message.content, message.reasoning_content ?? ""]))
   }
   signal?.throwIfAborted()
-  const success = status === "MESSAGE_STATUS_SUCCESS"
-  const partial = status === "MESSAGE_STATUS_PARTIAL"
+  // Studio 的 SUCCESS 表示请求结束，实际输出用满时也可能返回它。
+  // 只采用 final 的真实用量，绝不依据本地估算修补、派发或缓存可能截断的工具调用。
+  const limit = payload.chat.model.config?.max_tokens ?? STUDIO_MAX_OUTPUT_TOKENS
+  const capped = usage?.completion_tokens >= limit
+  const completed = status === "MESSAGE_STATUS_SUCCESS"
+  const success = completed && !capped
+  const partial = status === "MESSAGE_STATUS_PARTIAL" || (capped && (completed || intercepted))
   if (status === "MESSAGE_STATUS_CENSORED") return { message, usage, finishReason: "content_filter", reusable: false }
   if (status === "MESSAGE_STATUS_FAILED" || status === "MESSAGE_STATUS_CANCELLED") {
     throw replyError("studio_stream_error", "StepFun Studio 未完成本轮生成（" + status + "）。")
@@ -2033,13 +2044,20 @@ async function readStudioReply({ upstream, signal, payload, onDelta, onStart, pr
   if (!success && !partial && !intercepted) {
     throw replyError("studio_incomplete_stream", "StepFun Studio 连接提前结束，未收到有效的生成结束状态。")
   }
-  if (intercepted) {
+  if (intercepted && !partial) {
     calls.push(...nativeToolCalls(native))
   } else {
     parser?.finish({ complete: success })
   }
   if (partial) calls.length = 0
   if (!calls.length && (!message.content.trim() || (success && payload.toolRequired))) {
+    if (capped) {
+      throw replyError(
+        "studio_output_limit",
+        `StepFun Studio 已用满 ${limit} 个输出 token，未能返回可用正文或完整工具调用。请提高 max_completion_tokens 或 max_tokens，或缩短所需回复。`,
+        400,
+      )
+    }
     if (parser?.malformedCount() || native.size || payload.toolRequired) {
       throw replyError("studio_invalid_tool_call", "StepFun Studio 没有返回完整有效的本地工具调用，请检查工具定义或增加输出上限。")
     }
@@ -2081,7 +2099,8 @@ function createOpenAIStream({ meta, signal, readReply, releaseSlot }) {
         chunk({}, finishReason)
         if (usage) send({ ...meta, choices: [], usage })
       } catch (error) {
-        send({ error: { message: error.message, type: "api_error", code: error.studioCode ?? "studio_stream_error" } })
+        const type = openAiErrorType(error.studioStatus)
+        send({ error: { message: error.message, type, code: error.studioCode ?? "studio_stream_error" } })
       } finally {
         releaseSlot()
         if (!cancel.signal.aborted) {
@@ -2557,12 +2576,11 @@ async function chatCompletionsInner(auth, body, signal, control) {
   }
 
   const readReply = async (activeSignal, onDelta) => {
-    let messageId
+    const run = { ended: false }
     let committed = false
     try {
       const reply = await readStudioReply({
-        upstream, signal: activeSignal, payload, onDelta, promptText, cachedPromptTokens,
-        onStart: (id) => { messageId = id },
+        upstream, signal: activeSignal, payload, onDelta, run, promptText, cachedPromptTokens,
       })
       activeSignal?.throwIfAborted()
       if (reply.reusable) {
@@ -2573,7 +2591,7 @@ async function chatCompletionsInner(auth, body, signal, control) {
     } finally {
       if (!committed) {
         session.discard()
-        await cleanupConversation(auth, cid, messageId, true)
+        await cleanupConversation(auth, cid, run.messageId, !run.ended)
       }
     }
   }
@@ -2604,7 +2622,7 @@ async function chatCompletionsInner(auth, body, signal, control) {
     })
   } catch (error) {
     if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
-    return openAiErrorResponse(502, error.message, error.studioCode ?? "studio_stream_error")
+    return openAiErrorResponse(error.studioStatus ?? 502, error.message, error.studioCode ?? "studio_stream_error")
   }
 }
 
