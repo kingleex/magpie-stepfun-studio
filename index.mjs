@@ -16,9 +16,8 @@
 // 用 platform 的 PassportService/RefreshToken 换新并写回插件凭据。
 //
 // 局限：
-//   - Studio 的聊天不是标准函数调用接口，插件不支持 OpenAI 的 tools / tool_choice；
-//   - 每次 OpenAI 请求都新建一个 Studio 会话、结束后删除，历史消息会折叠成
-//     一条 content（system 消息进 system_prompt），不能保留 Studio 自己的多轮状态；
+//   - 本地工具通过提示词桥接，参数仍需调用方校验；
+//   - 只有上下文与已完成的对话一致时才复用 Studio 会话；
 //   - 图片等附件暂未转发。
 //
 // 非官方插件：接口取自 Studio 网页端，服务端变动可能让它失效；用套餐的
@@ -224,11 +223,13 @@ let fetchImpl = globalThis.fetch
 let readFileImpl = readFileSync
 let homedirPath = osHomedir()
 let nowImpl = () => Date.now()
+let retryDelayOverride
 
 // 测试钩子：把网络、文件系统和 home 目录注入成可替换实现，测试不碰真实账号与网络。
 function setTestHooks(hooks = {}) {
   if ("fetch" in hooks) {
     fetchImpl = hooks.fetch ?? globalThis.fetch
+    retryDelayOverride = hooks.retryDelayMs
     statefulConversations.clear()
     censoredSystemPromptHashes.clear()
   }
@@ -618,9 +619,10 @@ const MAX_STUDIO_CONCURRENCY = 6
 const MAX_RATE_LIMIT_RETRIES = 8
 const studioSlots = new Map()
 
-// Studio 的套餐并发上限是 12；本地先排队限到 8，避免 Claude Code/ZCode 的
+// Studio 的套餐并发上限是 12；本地先排队限到 6，避免 Claude Code/ZCode 的
 // 子代理一拥而上把并发打满后全部 502。
 async function acquireStudioSlot(authKey, signal) {
+  signal?.throwIfAborted()
   const key = authKey || "default"
   let state = studioSlots.get(key)
   if (!state) {
@@ -668,10 +670,17 @@ async function acquireStudioSlot(authKey, signal) {
 }
 
 function isStudioRateLimited(error) {
-  return error?.httpStatus === 429 || String(error?.bizCode || "").includes("STUDIO_RATE_LIMITED")
+  if (error?.bizCode === "STUDIO_QUOTA_EXCEEDED") return false
+  return (
+    error?.httpStatus === 429 ||
+    error?.bizCode === "STUDIO_RATE_LIMITED" ||
+    error?.bizCode === "RATE_LIMIT_EXCEEDED" ||
+    /\bconcurrency reached,\s*current:\s*\d+,\s*limit:\s*\d+/i.test(error?.message ?? "")
+  )
 }
 
 function retryDelayMs(attempt) {
+  if (retryDelayOverride !== undefined) return retryDelayOverride
   return Math.min(8000, 800 * 2 ** attempt) + Math.floor(Math.random() * 300)
 }
 const recentPrompts = new Map()
@@ -974,13 +983,9 @@ function callFromObject(obj, localTools) {
     }
   }
   let args = fn.arguments ?? fn.parameters ?? obj.arguments ?? obj.args ?? obj.input ?? obj.parameters ?? {}
-  if (typeof args === "string") {
-    const parsed = tryParseJsonLoose(args)
-    args = parsed !== undefined ? JSON.stringify(parsed) : JSON.stringify({ raw: args })
-  } else {
-    args = JSON.stringify(args ?? {})
-  }
-  return { name, arguments: args }
+  if (typeof args === "string") args = tryParseJsonLoose(args)
+  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined
+  return { name, arguments: JSON.stringify(args) }
 }
 
 // options.complete：模型是正常写完的（流以 MESSAGE_STATUS_SUCCESS 结束）。只有这时才会补结尾缺的右括号。
@@ -1041,10 +1046,9 @@ function parseXmlToolCall(raw) {
     if (!value) continue
     const parsedJson = tryParseJsonLoose(value)
     if (key === "arguments" || key === "args") {
-      if (parsedJson && typeof parsedJson === "object" && !Array.isArray(parsedJson)) {
-        args = { ...args, ...parsedJson }
-        foundArgs = true
-      }
+      if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) return undefined
+      args = { ...args, ...parsedJson }
+      foundArgs = true
       continue
     }
     if (!key || key === "name") continue
@@ -1094,14 +1098,19 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
     malformed += 1
     if (onMalformed) onMalformed(raw)
   }
-  const emitToolFromRaw = (raw, useLocalTools = true) => {
-    const call = parseToolCallBlock(raw, useLocalTools && localTools.size ? localTools : undefined, parseOptions())
+  const emitToolFromRaw = (raw) => {
+    const call = parseToolCallBlock(raw, localTools, parseOptions())
     if (call) {
       onToolCall(call)
       return true
     }
     failCall(raw)
     return false
+  }
+  const emitXmlTool = (raw) => {
+    const call = callFromObject(parseXmlToolCall(raw), localTools)
+    if (call) onToolCall(call)
+    else failCall(raw)
   }
   const handleJsonCandidate = (candidate) => {
     const call = parseToolCallBlock(candidate, localTools.size ? localTools : undefined, parseOptions())
@@ -1148,25 +1157,25 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         candidates.sort((x, y) => x.idx - y.idx)
         const first = candidates[0]
         if (first.idx > 0) emitContent(pending.slice(0, first.idx))
+        pending = pending.slice(first.idx)
         if (first.kind === "end" || first.kind === "stray") {
-          pending = pending.slice(first.idx + first.match[0].length)
+          pending = pending.slice(first.match[0].length)
           continue
         }
         if (first.kind === "start") {
-          pending = pending.slice(first.idx + first.match[0].length)
+          pending = pending.slice(first.match[0].length)
           mode = "marker"
           markerBuf = ""
           continue
         }
         if (first.kind === "xml") {
-          pending = pending.slice(first.idx + first.match[0].length)
+          pending = pending.slice(first.match[0].length)
           mode = "xml"
           xmlId = String(first.match[1] || "").toLowerCase()
           xmlBuf = ""
           continue
         }
         if (first.kind === "json") {
-          pending = pending.slice(first.idx)
           mode = "json"
           jsonBuf = ""
           depth = 0
@@ -1175,7 +1184,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
           continue
         }
         // fence: only buffer it when the first line looks like a JSON/marker tool block
-        const rest = pending.slice(first.idx + 3)
+        const rest = pending.slice(3)
         const lineEnd = rest.indexOf("\n")
         const firstLine = lineEnd === -1 ? rest : rest.slice(0, lineEnd)
         if (lineEnd === -1 && rest.length < 32) {
@@ -1186,29 +1195,26 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         const afterTrim = afterOpen.replace(/^\s+/, "")
         if (!afterTrim.startsWith("{") && !TOOL_CALL_START_RE.test(afterTrim)) {
           // ordinary code block: emit the fence opener and carry on
-          emitContent(pending.slice(0, first.idx + 3))
+          emitContent(pending.slice(0, 3))
           pending = rest
           continue
         }
-        const closeIdx = pending.indexOf("```", first.idx + 3)
+        const closeIdx = pending.indexOf("```", 3)
         if (closeIdx === -1) {
           // keep from the fence opener until it closes
-          const before = pending.slice(0, first.idx)
-          emitContent(before)
-          pending = pending.slice(first.idx)
           return
         }
-        const innerStart = first.idx + 3 + (lineEnd === -1 ? 0 : lineEnd + 1)
+        const innerStart = 3 + (lineEnd === -1 ? 0 : lineEnd + 1)
         const inner = pending.slice(innerStart, closeIdx)
         const closeEnd = closeIdx + 3
-        const fenceText = pending.slice(first.idx, closeEnd)
+        const fenceText = pending.slice(0, closeEnd)
         const marker = TOOL_CALL_START_RE.exec(inner)
         if (marker) {
           const end = TOOL_CALL_END_RE.exec(inner.slice(marker.index + marker[0].length))
           const raw = end
             ? inner.slice(marker.index + marker[0].length, marker.index + marker[0].length + end.index)
             : inner.slice(marker.index + marker[0].length)
-          emitToolFromRaw(raw, false)
+          emitToolFromRaw(raw)
         } else {
           const call = parseToolCallBlock(inner, localTools.size ? localTools : undefined)
           if (call) onToolCall(call)
@@ -1233,7 +1239,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         const raw = markerBuf
         markerBuf = ""
         mode = "text"
-        emitToolFromRaw(raw, false)
+        emitToolFromRaw(raw)
         continue
       }
       if (mode === "xml") {
@@ -1261,9 +1267,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         xmlBuf = ""
         xmlId = ""
         mode = "text"
-        const call = parseXmlToolCall(rawXml)
-        if (call) onToolCall(call)
-        else failCall(rawXml)
+        emitXmlTool(rawXml)
         continue
       }
       // mode === "json": accumulate a balanced JSON object
@@ -1315,14 +1319,13 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         const raw = markerBuf + pending
         markerBuf = ""
         pending = ""
-        emitToolFromRaw(raw, false)
+        emitToolFromRaw(raw)
       } else if (mode === "xml") {
         const rawXml = xmlBuf + pending
         xmlBuf = ""
         xmlId = ""
         pending = ""
-        const call = parseXmlToolCall(rawXml)
-        if (call) onToolCall(call)
+        if (completeOutput && /<\/function>\s*$/i.test(rawXml)) emitXmlTool(rawXml)
         else failCall(rawXml)
       } else if (mode === "json") {
         const raw = jsonBuf + pending
@@ -1655,53 +1658,60 @@ const TOOL_CONTINUE_SUFFIX =
   "\n\n继续作为 assistant 处理上面的工具结果：需要下一个工具就只输出一个 JSON 对象（{\"name\":\"...\",\"arguments\":{...}}），否则直接给出最终回复；不要重复工具结果或历史标签。"
 const TOOL_CONTINUE_SUFFIX_PLAIN = "\n\n继续作为 assistant 处理上面的工具结果。"
 
-function composeStudioContent(current, transcript, latestIsTool, hasTools, omittedCount = 0) {
-  let content = current
-  if (transcript) {
-    const omitted =
-      omittedCount > 0
-        ? `[OLDER CONVERSATION OMITTED: ${omittedCount} earlier messages removed to fit StepFun Studio 1 MiB request limit]\n\n`
-        : ""
-    content = CONVERSATION_HEADER + omitted + transcript + CONVERSATION_FOOTER + content
-  }
-  if (latestIsTool) content += hasTools ? TOOL_CONTINUE_SUFFIX : TOOL_CONTINUE_SUFFIX_PLAIN
-  return content
+function historyHeader(omittedCount) {
+  if (!omittedCount) return CONVERSATION_HEADER
+  return CONVERSATION_HEADER + `[OLDER CONVERSATION OMITTED: ${omittedCount} earlier messages removed to fit StepFun Studio 1 MiB request limit]\n\n`
 }
 
-// Studio 的请求体上限约 1 MiB，长会话或超大工具结果会先撞上它而不是模型上下文。
-// 这里保留最新消息和尽可能多的最近历史，从最旧的消息开始丢弃；单条最新消息过大时
-// 保留头尾、截断中间。
-function fitStudioContent({ rest, toolNames, latestIsTool, hasTools, maxJsonBytes, currentText }) {
-  const latest = rest[rest.length - 1]
-  let current = typeof currentText === "string" ? currentText : messageContentLine(latest, toolNames)
+// 把短结果完整保留，再把剩余空间均分给长结果。合并后再截断会整条吞掉中间的工具结果。
+function fitToolResults(results, budget) {
+  const joined = results.join("\n\n")
+  if (jsonStringByteLength(joined) <= budget) return joined
+  const sizes = results.map((text, index) => ({ index, size: jsonStringByteLength(text) }))
+  let remaining = budget - (results.length - 1) * jsonStringByteLength("\n\n")
+  const output = []
+  for (const [offset, { index }] of sizes.sort((a, b) => a.size - b.size).entries()) {
+    const share = Math.floor(remaining / (results.length - offset))
+    output[index] = truncateTextToJsonBytes(results[index], share, "tool result")
+    remaining -= jsonStringByteLength(output[index])
+  }
+  return truncateTextToJsonBytes(output.join("\n\n"), budget, "tool results")
+}
+
+function fitStudioContent({ rest, toolNames, latestIsTool, hasTools, maxJsonBytes }) {
+  let start = rest.length - 1
+  if (latestIsTool) {
+    while (start > 0 && rest[start - 1].role === "tool") start -= 1
+  }
   const suffix = latestIsTool ? (hasTools ? TOOL_CONTINUE_SUFFIX : TOOL_CONTINUE_SUFFIX_PLAIN) : ""
-  const suffixBytes = jsonStringByteLength(suffix)
-  if (jsonStringByteLength(current) + suffixBytes > maxJsonBytes) {
-    current = truncateTextToJsonBytes(current, Math.max(1, maxJsonBytes - suffixBytes), "message")
+  const available = maxJsonBytes - jsonStringByteLength(suffix)
+  let budget = available
+  const history = rest.slice(0, start).map((message) => historyLine(message, toolNames))
+  const separatorBytes = jsonStringByteLength("\n\n")
+  const historySizes = history.map(jsonStringByteLength)
+  const historyOverhead = (omitted) => jsonStringByteLength(historyHeader(omitted) + CONVERSATION_FOOTER)
+  let current
+  if (latestIsTool) {
+    // 未命中会话缓存时给最近的对话留一点空间，避免巨大工具结果挤掉原始问题。
+    if (history.length) {
+      const fullHistory = historySizes.reduce((total, size) => total + size + separatorBytes, historyOverhead(0) - separatorBytes)
+      budget -= Math.min(fullHistory, Math.floor(budget / 4), 64 * 1024)
+    }
+    current = fitToolResults(rest.slice(start).map((message) => messageContentLine(message, toolNames)), budget)
+  } else {
+    current = truncateTextToJsonBytes(messageContentLine(rest[start], toolNames), budget, "message")
   }
-  const lines = rest.slice(0, -1).map((message) => historyLine(message, toolNames))
-  const contentFor = (start) =>
-    composeStudioContent(
-      current,
-      lines.slice(start).join("\n\n"),
-      latestIsTool,
-      hasTools,
-      start,
-    )
-  const sizeFor = (start) => jsonStringByteLength(contentFor(start))
-  if (sizeFor(0) <= maxJsonBytes) return contentFor(0)
-  let low = 0
-  let high = lines.length
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2)
-    if (sizeFor(mid) <= maxJsonBytes) high = mid
-    else low = mid + 1
+  // 只对每条历史计算一次转义后的字节数，避免反复拼接并序列化整段长对话。
+  const remaining = available - jsonStringByteLength(current)
+  let used = 0
+  let keepFrom = history.length
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    used += historySizes[i] + (i < history.length - 1 ? separatorBytes : 0)
+    if (used > remaining) break
+    if (used + historyOverhead(i) <= remaining) keepFrom = i
   }
-  let start = low
-  while (start < lines.length && sizeFor(start) > maxJsonBytes) start += 1
-  while (start > 0 && sizeFor(start - 1) <= maxJsonBytes) start -= 1
-  if (start >= lines.length) return composeStudioContent(current, "", latestIsTool, hasTools, 0)
-  return contentFor(start)
+  if (keepFrom === history.length) return current + suffix
+  return historyHeader(keepFrom) + history.slice(keepFrom).join("\n\n") + CONVERSATION_FOOTER + current + suffix
 }
 
 function splitPromptMessages(messages) {
@@ -1730,7 +1740,8 @@ function studioChatFromRequest(body, options = {}) {
   }
   const toolChoice = body?.tool_choice
   const toolsDisabled = toolChoice === "none" || (toolChoice && typeof toolChoice === "object" && toolChoice.type === "none")
-  const tools = toolsDisabled ? [] : normalizeTools(body?.tools)
+  const selected = toolChoice?.function?.name ?? toolChoice?.name
+  const tools = toolsDisabled ? [] : normalizeTools(body?.tools).filter((tool) => !selected || tool.name === selected)
   const hasTools = tools.length > 0
   if (hasTools && !omitSystemPrompt) {
     systemParts.push(buildToolBridgePrompt(tools, toolChoice))
@@ -1762,6 +1773,9 @@ function studioChatFromRequest(body, options = {}) {
     config.effort = effort
   } else if (typeof effortRaw === "string" && ["none", "off", "disabled"].includes(effortRaw.trim().toLowerCase())) {
     config.thinking = false
+  } else if (!effortRaw && config.max_tokens <= 128) {
+    // 标题和探活请求的预算很小，默认思考容易用完全部额度。
+    config.thinking = false
   }
 
   const chat = {
@@ -1788,7 +1802,6 @@ function studioChatFromRequest(body, options = {}) {
         latestIsTool: rest[rest.length - 1].role === "tool",
         hasTools,
         maxJsonBytes: Math.max(1, contentBudget),
-        currentText: options?.currentText,
       })
     : ""
   chat.content = content
@@ -1831,10 +1844,13 @@ async function* readEvents(upstream, signal) {
   const reader = upstream.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
+  const cancel = () => reader.cancel().catch(() => {})
+  signal?.addEventListener("abort", cancel, { once: true })
   try {
     while (true) {
-      if (signal?.aborted) throw signal.reason ?? new Error("请求已取消")
+      signal?.throwIfAborted()
       const { value, done } = await reader.read()
+      signal?.throwIfAborted()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       let newline
@@ -1845,28 +1861,19 @@ async function* readEvents(upstream, signal) {
         if (parsed) yield eventOf(parsed)
       }
     }
-    const tail = parseSseLine(buffer)
+    const tail = parseSseLine(buffer + decoder.decode())
     if (tail) yield eventOf(tail)
   } finally {
+    signal?.removeEventListener("abort", cancel)
+    cancel()
     try {
       reader.releaseLock()
     } catch {}
   }
 }
 
-function finishReasonOf(status) {
-  switch (status) {
-    case "MESSAGE_STATUS_CENSORED":
-      return "content_filter"
-    case "MESSAGE_STATUS_SUCCESS":
-    case "MESSAGE_STATUS_PARTIAL":
-    case "MESSAGE_STATUS_CANCELLED":
-      return "stop"
-    case "MESSAGE_STATUS_FAILED":
-      return "stop"
-    default:
-      return "stop"
-  }
+function replyError(code, message) {
+  return Object.assign(new Error(message), { studioCode: code })
 }
 
 function openAiErrorResponse(status, message, code) {
@@ -1885,9 +1892,10 @@ function openAiErrorResponse(status, message, code) {
 }
 
 function studioErrorStatus(error, body) {
-  const code = String(error?.bizCode ?? body?.biz_code ?? "")
+  const code = String(error?.bizCode ?? body?.biz_code ?? body?.code ?? "")
+  const cause = error ?? { bizCode: code, message: body?.message }
+  if (code === "STUDIO_QUOTA_EXCEEDED" || isStudioRateLimited(cause)) return 429
   if (error?.httpStatus) return error.httpStatus
-  if (code === "STUDIO_QUOTA_EXCEEDED" || code === "RATE_LIMIT_EXCEEDED" || code === "STUDIO_RATE_LIMITED") return 429
   if (code === "CONTEXT_LENGTH_EXCEEDED") return 400
   if (code === "CENSORED") return 400
   return 502
@@ -1927,231 +1935,145 @@ function cleanupConversation(auth, cid, messageId, aborted) {
   })()
 }
 
-function createOpenAIStream({
-  auth,
-  upstream,
-  modelName,
-  cid,
-  signal,
-  toolsEnabled,
-  localToolNames,
-  promptText,
-  cachedPromptTokens,
-  releaseSlot,
-  onDone,
-  onFailed,
-}) {
-  const encoder = new TextEncoder()
-  const id = `chatcmpl-${randomBytes(12).toString("hex")}`
-  const created = Math.floor(Date.now() / 1000)
-  let messageId
-  let finalStatus
-  let usage
-  let cancelled = false
-  let cleaned = false
-  let failed = false
-  let terminalSeen = false
-  let reader
-
-  const cleanup = ({ aborted = false, persist = false } = {}) => {
-    if (cleaned) return
-    cleaned = true
+// 原生事件不是提示词里的 JSON。没有完整的参数对象就不能把调用交给本地工具。
+function nativeToolCalls(blocks) {
+  return [...blocks.entries()].sort(([a], [b]) => Number(a) - Number(b)).map(([, call]) => {
+    let args
     try {
-      if (persist) onDone?.()
-      else onFailed?.()
+      args = JSON.parse(call.args)
     } catch {}
-    const task = persist ? undefined : cleanupConversation(auth, cid, messageId, aborted)
-    Promise.resolve(task)
-      .catch(() => undefined)
-      .finally(() => {
-        try {
-          releaseSlot?.()
-        } catch {}
-      })
-  }
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      throw replyError("studio_invalid_tool_call", "StepFun Studio 原生工具参数不完整，已停止本轮调用。")
+    }
+    return { name: call.name, arguments: call.args.trim() }
+  })
+}
 
-  return new ReadableStream(
-    {
-      async start(controller) {
-        const send = (obj) => {
-          if (!cancelled) controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`))
+// 流式和非流式共享同一套结束判断。文字可以逐段转发，工具调用要等本轮确认完成。
+async function readStudioReply({ upstream, signal, payload, onDelta, onStart, promptText, cachedPromptTokens }) {
+  const message = { role: "assistant", content: "" }
+  const tools = new Set(payload.toolNames)
+  const native = new Map()
+  const calls = []
+  let status
+  let usage
+  let intercepted = false
+  const onContent = (content) => {
+    message.content += content
+    onDelta?.({ content })
+  }
+  const parser = payload.hasTools
+    ? createToolCallStreamParser({ onContent, onToolCall: (call) => calls.push(call), localToolNames: payload.toolNames })
+    : null
+  try {
+    for await (const { type, data } of readEvents(upstream, signal)) {
+      signal?.throwIfAborted()
+      if (type === "message_start") {
+        onStart(data.message_id)
+      } else if (type === "tool_call_start" && tools.has(data.tool_name)) {
+        native.set(data.block_index ?? native.size, {
+          name: data.tool_name, args: typeof data.arguments_json === "string" ? data.arguments_json : "",
+        })
+      } else if (type === "tool_call_delta") {
+        const call = native.get(data.block_index ?? 0)
+        const piece = data.progress_text ?? data.delta ?? data.arguments_json
+        if (call && typeof piece === "string") call.args += piece
+      } else if (type === "reasoning_delta" && typeof data.delta === "string" && data.delta) {
+        message.reasoning_content = (message.reasoning_content ?? "") + data.delta
+        onDelta?.({ reasoning_content: data.delta })
+      } else if (type === "error") {
+        const description = String(data.message ?? data.error?.message ?? data.error ?? "StepFun Studio 返回了错误")
+        if (!native.size || !/tool_unavailable/i.test(String(data.code ?? data.biz_code ?? "") + " " + description)) {
+          throw replyError("studio_stream_error", description)
         }
-        const chunk = (delta, finishReason = null) =>
-          send({
-            id,
-            object: "chat.completion.chunk",
-            created,
-            model: modelName,
-            choices: [{ index: 0, delta, finish_reason: finishReason }],
-          })
-        let toolCallCount = 0
-        let emittedToolCall = false
-        let interceptedNative = false
-        const completionParts = []
-        const localTools = new Set(Array.isArray(localToolNames) ? localToolNames : [])
-        const emitToolCall = (call) => {
-          emittedToolCall = true
-          completionParts.push(call.name, call.arguments)
-          const index = toolCallCount++
-          chunk({
-            tool_calls: [
-              {
-                index,
-                id: `call_${randomBytes(12).toString("hex")}`,
-                type: "function",
-                function: { name: call.name, arguments: call.arguments },
-              },
-            ],
-          })
+        intercepted = true
+        break
+      } else if (type === "done") {
+        status = data.final_status
+        intercepted = native.size > 0 && status === "MESSAGE_STATUS_SUCCESS"
+        break
+      } else if (!native.size && type === "text_delta" && typeof data.delta === "string" && data.delta) {
+        if (parser) parser.push(data.delta)
+        else onContent(data.delta)
+      } else if (type === "final") {
+        usage = usageOf(data.usage)
+      }
+    }
+  } catch (error) {
+    if (error?.studioCode) throw error
+    throw replyError("studio_stream_error", streamInterruptedMessage(error, [message.content, message.reasoning_content ?? ""]))
+  }
+  signal?.throwIfAborted()
+  const success = status === "MESSAGE_STATUS_SUCCESS"
+  const partial = status === "MESSAGE_STATUS_PARTIAL"
+  if (status === "MESSAGE_STATUS_CENSORED") return { message, usage, finishReason: "content_filter", reusable: false }
+  if (status === "MESSAGE_STATUS_FAILED" || status === "MESSAGE_STATUS_CANCELLED") {
+    throw replyError("studio_stream_error", "StepFun Studio 未完成本轮生成（" + status + "）。")
+  }
+  if (!success && !partial && !intercepted) {
+    throw replyError("studio_incomplete_stream", "StepFun Studio 连接提前结束，未收到有效的生成结束状态。")
+  }
+  if (intercepted) {
+    calls.push(...nativeToolCalls(native))
+  } else {
+    parser?.finish({ complete: success })
+  }
+  if (partial) calls.length = 0
+  if (!calls.length && !message.content.trim()) {
+    if (parser?.malformedCount() || native.size) {
+      throw replyError("studio_invalid_tool_call", "StepFun Studio 没有返回完整有效的本地工具调用，请检查工具定义或增加输出上限。")
+    }
+    throw replyError("studio_empty_reply", "StepFun Studio 未返回正文或工具调用，请提高输出上限或降低推理强度。")
+  }
+  if (calls.length) {
+    message.tool_calls = calls.map((fn) => ({
+      id: "call_" + randomBytes(12).toString("hex"), type: "function", function: fn,
+    }))
+    if (!usage) {
+      const parts = [message.content, message.reasoning_content ?? "", ...calls.flatMap((call) => [call.name, call.arguments])]
+      usage = estimateUsage(promptText, parts, cachedPromptTokens)
+    }
+  }
+  return {
+    message,
+    usage,
+    finishReason: calls.length ? "tool_calls" : partial ? "length" : "stop",
+    reusable: success && !intercepted && !parser?.malformedCount(),
+  }
+}
+
+function createOpenAIStream({ meta, signal, readReply, releaseSlot }) {
+  const encoder = new TextEncoder()
+  const cancel = new AbortController()
+  const active = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal
+  return new ReadableStream({
+    async start(controller) {
+      const send = (obj) => {
+        if (!cancel.signal.aborted) controller.enqueue(encoder.encode("data: " + JSON.stringify(obj) + "\n\n"))
+      }
+      const chunk = (delta, finish_reason = null) => send({ ...meta, choices: [{ index: 0, delta, finish_reason }] })
+      try {
+        chunk({ role: "assistant", content: "" })
+        const { message, usage, finishReason } = await readReply(active, chunk)
+        for (const [index, call] of (message.tool_calls ?? []).entries()) {
+          chunk({ tool_calls: [{ index, ...call }] })
         }
-        const parser = toolsEnabled
-          ? createToolCallStreamParser({
-              onContent: (text) => chunk({ content: text }),
-              onToolCall: emitToolCall,
-              localToolNames,
-            })
-          : null
-        // 有些时候模型会不顾提示、直接走 Studio 的原生工具调用。只要它调的是
-        // 本地工具（Read/Bash/Edit...），这里拦下来转成 OpenAI tool_calls，
-        // 不等 Studio 返回 tool_unavailable，也不把后面的道歉文本放给用户。
-        const nativeBlocks = new Map()
-        const finalizeNative = () => {
-          if (!nativeBlocks.size) return false
-          const calls = [...nativeBlocks.entries()]
-            .sort((a, b) => Number(a[0]) - Number(b[0]))
-            .map(([, call]) => ({ name: call.name, arguments: call.args && call.args.trim() ? call.args.trim() : "{}" }))
-          nativeBlocks.clear()
-          for (const call of calls) emitToolCall(call)
-          interceptedNative = true
-          return true
+        chunk({}, finishReason)
+        if (usage) send({ ...meta, choices: [], usage })
+      } catch (error) {
+        send({ error: { message: error.message, type: "api_error", code: error.studioCode ?? "studio_stream_error" } })
+      } finally {
+        releaseSlot()
+        if (!cancel.signal.aborted) {
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+          controller.close()
         }
-        try {
-          chunk({ role: "assistant", content: "" })
-          reader = upstream.body.getReader()
-          const decoder = new TextDecoder()
-          let buffer = ""
-          let done = false
-          while (!done && !cancelled) {
-            const read = await reader.read()
-            if (read.done) break
-            buffer += decoder.decode(read.value, { stream: true })
-            let newline
-            while ((newline = buffer.indexOf("\n")) >= 0 && !done) {
-              const line = buffer.slice(0, newline)
-              buffer = buffer.slice(newline + 1)
-              const raw = parseSseLine(line)
-              if (!raw) continue
-              const { type, data } = eventOf(raw)
-              if (type === "message_start") {
-                messageId = data.message_id ?? messageId
-              } else if (type === "tool_call_start") {
-                const name = typeof data.tool_name === "string" ? data.tool_name : ""
-                if (localTools.has(name)) {
-                  const key = data.block_index ?? nativeBlocks.size
-                  nativeBlocks.set(key, {
-                    name,
-                    args: typeof data.arguments_json === "string" ? data.arguments_json : "",
-                  })
-                }
-              } else if (type === "tool_call_delta") {
-                const call = nativeBlocks.get(data.block_index)
-                if (call) {
-                  const piece = data.progress_text ?? data.delta ?? data.arguments_json ?? ""
-                  if (typeof piece === "string") call.args += piece
-                }
-              } else if (
-                nativeBlocks.size > 0 &&
-                (type === "text_delta" || type === "message_stop" || type === "done" || type === "final" || type === "error")
-              ) {
-                finalizeNative()
-                done = true
-              } else if (type === "reasoning_delta" && typeof data.delta === "string" && data.delta) {
-                completionParts.push(data.delta)
-                chunk({ reasoning_content: data.delta })
-              } else if (type === "text_delta" && typeof data.delta === "string" && data.delta) {
-                completionParts.push(data.delta)
-                if (parser) parser.push(data.delta)
-                else chunk({ content: data.delta })
-              } else if (type === "final") {
-                terminalSeen = true
-                usage = usageOf(data.usage)
-              } else if (type === "error") {
-                failed = true
-                send({
-                  error: {
-                    message: String(data.message ?? data.error ?? "StepFun Studio 返回了错误"),
-                    type: "api_error",
-                  },
-                })
-                done = true
-              } else if (type === "done") {
-                terminalSeen = true
-                finalStatus = data.final_status
-                done = true
-              }
-            }
-          }
-          if (parser && !interceptedNative) parser.finish({ complete: terminalSeen && finalStatus === "MESSAGE_STATUS_SUCCESS" })
-          if (!usage && (emittedToolCall || interceptedNative)) usage = estimateUsage(promptText, completionParts, cachedPromptTokens)
-          if (!cancelled) {
-            chunk({}, emittedToolCall ? "tool_calls" : finishReasonOf(finalStatus))
-            if (usage) {
-              send({
-                id,
-                object: "chat.completion.chunk",
-                created,
-                model: modelName,
-                choices: [],
-                usage,
-              })
-            }
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-            try {
-              controller.close()
-            } catch {}
-          }
-        } catch (error) {
-          failed = true
-          if (!cancelled) {
-            try {
-              send({
-                error: { message: streamInterruptedMessage(error, completionParts), type: "api_error" },
-              })
-              controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-              controller.close()
-            } catch {}
-          }
-        } finally {
-          const persist =
-            !failed &&
-            !cancelled &&
-            !signal?.aborted &&
-            !interceptedNative &&
-            terminalSeen &&
-            !isFailedFinalStatus(finalStatus)
-          cleanup({
-            aborted: cancelled || Boolean(signal?.aborted) || interceptedNative || failed || !terminalSeen,
-            persist,
-          })
-          if (reader) {
-            try {
-              await reader.cancel()
-            } catch {}
-          }
-        }
-      },
-      cancel() {
-        cancelled = true
-        cleanup({ aborted: true, persist: false })
-        if (reader) {
-          try {
-            reader.cancel().catch(() => {})
-          } catch {}
-        }
-      },
+      }
     },
-    { highWaterMark: 1 },
-  )
+    cancel() {
+      cancel.abort()
+    },
+  })
 }
 
 async function openStudioStream(auth, payload, signal) {
@@ -2215,7 +2137,7 @@ const STATEFUL_TTL_MS = 24 * 60 * 60 * 1000
 const statefulConversations = new Map()
 
 function statefulAccountKey(auth) {
-  return String(auth?.key ?? auth?.metadata?.login?.uid ?? "default")
+  return JSON.stringify([siteOf(auth), auth?.key, auth?.metadata?.uid ?? auth?.metadata?.login?.uid])
 }
 
 function statefulEntries(auth) {
@@ -2281,63 +2203,33 @@ function commitStatefulEntry(auth, entry, hashes) {
   trimStatefulEntries(auth, list, entry)
 }
 
-// 客户端的对话历史每轮都会重发；用消息签名定位同一个 Studio 会话，
-// 命中时只发送新增的 user/tool 消息。
-function stateMessageSignature(message) {
-  const role = String(message?.role ?? "")
-  const content = JSON.stringify(message?.content ?? null)
-  if (role === "assistant") {
-    const calls = Array.isArray(message?.tool_calls)
-      ? message.tool_calls.map((call) => ({
-          name: call?.function?.name ?? call?.name ?? "",
-          arguments: call?.function?.arguments ?? call?.arguments ?? "",
-        }))
-      : []
-    return `${role}\u0000${content}\u0000${JSON.stringify(calls)}`
+// 只存签名。客户端可能重写工具 id 或把空 content 改为 null，按实际可见回复和工具参数比对。
+function digest(text) {
+  return createHash("sha256").update(text).digest("base64url")
+}
+
+function stateMessageHash(message) {
+  if (message.role === "assistant") {
+    const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+    const blocks = calls.map((call) => {
+      const fn = call.function ?? call
+      return toolCallBlock(fn.name, fn.arguments)
+    })
+    return digest(JSON.stringify(["assistant", textOfContent(message.content).trim(), blocks]))
   }
-  if (role === "tool") return `${role}\u0000${message?.name ?? ""}\u0000${content}`
-  return `${role}\u0000${content}`
+  return digest(JSON.stringify([message.role, message.name, message.tool_call_id, message.content]))
 }
 
-function stateMessageHashes(messages) {
-  return messages.map((message) =>
-    createHash("sha256").update(stateMessageSignature(message)).digest("base64url"),
-  )
-}
-
-// 新增的消息可以是“若干条 assistant + 最后一条 user/tool”，也可以是 assistant 后面的一组 tool 结果
-// （模型一轮里并行调用多个工具时，每个结果是一条消息）。assistant 的输出已经在 Studio 会话里，不用重发；
-// 一次新增两轮以上的不认，照旧新开对话，免得漏掉中间的 assistant 消息。
-function continuationMessages(newMessages) {
-  if (!Array.isArray(newMessages) || !newMessages.length) return undefined
-  const last = newMessages[newMessages.length - 1]
-  if (!last || (last.role !== "user" && last.role !== "tool")) return undefined
-  let index = 0
-  while (index < newMessages.length - 1 && newMessages[index]?.role === "assistant") index += 1
-  if (index === newMessages.length - 1) return [last]
-  const results = newMessages.slice(index)
-  return results.every((message) => message?.role === "tool") ? results : undefined
-}
-
-function findStatefulMatch(auth, modelId, rest, hashes) {
-  const list = sweepStatefulConversations(auth)
-  let best
-  for (const entry of list) {
-    if (entry.busy || entry.modelId !== modelId || entry.site !== siteOf(auth)) continue
-    if (!entry.hashes?.length || entry.hashes.length >= hashes.length) continue
-    let matches = true
-    for (let index = 0; index < entry.hashes.length; index += 1) {
-      if (entry.hashes[index] !== hashes[index]) {
-        matches = false
-        break
-      }
-    }
-    if (!matches) continue
-    const others = continuationMessages(rest.slice(entry.hashes.length))
-    if (!others) continue
-    if (!best || entry.hashes.length > best.entry.hashes.length) best = { entry, others }
+function findStatefulMatch(auth, modelId, contextHash, rest, hashes) {
+  for (const entry of sweepStatefulConversations(auth)) {
+    if (entry.busy || entry.modelId !== modelId || entry.contextHash !== contextHash) continue
+    if (entry.hashes.length >= hashes.length) continue
+    if (!entry.hashes.every((hash, index) => hash === hashes[index])) continue
+    // 缓存已包含上次真实的 assistant 回复。只接受一条新问题或同一轮的多个工具结果。
+    const others = rest.slice(entry.hashes.length)
+    if (others.length === 1 && others[0].role === "user") return { entry, others }
+    if (others.every((message) => message.role === "tool")) return { entry, others }
   }
-  return best
 }
 
 function buildStatefulPayload(body, others, rest, options = {}) {
@@ -2345,20 +2237,7 @@ function buildStatefulPayload(body, others, rest, options = {}) {
   const { systemMessages } = splitPromptMessages(body?.messages)
   const toolNames = collectToolNames(rest)
   const previous = omitSystemPrompt ? [] : systemMessages
-  const messages = Array.isArray(others) ? others : [others]
-  // Studio 一轮只收一条消息：并行调用的多个工具结果合成一条（每条结果仍带自己的 [TOOL RESULT: 名字] 标签）。
-  if (messages.length > 1) {
-    const currentText = messages.map((message) => messageContentLine(message, toolNames)).join("\n\n")
-    return studioChatFromRequest(
-      { ...body, messages: [...previous, messages[messages.length - 1]] },
-      { toolNames, omitSystemPrompt, currentText },
-    )
-  }
-  return studioChatFromRequest({ ...body, messages: [...previous, ...messages] }, { toolNames, omitSystemPrompt })
-}
-
-function isFailedFinalStatus(status) {
-  return status === "MESSAGE_STATUS_FAILED" || status === "MESSAGE_STATUS_CENSORED"
+  return studioChatFromRequest({ ...body, messages: [...previous, ...others] }, { toolNames, omitSystemPrompt })
 }
 
 function studioPromptText(payload) {
@@ -2413,9 +2292,10 @@ async function chatCompletionsInner(auth, body, signal, control) {
   const modelId = String(body?.model ?? "").trim()
   if (!modelId) return openAiErrorResponse(400, "缺少 model", "invalid_model")
 
-  const { rest } = splitPromptMessages(body?.messages)
-  const restHashes = stateMessageHashes(rest)
-  const match = findStatefulMatch(auth, modelId, rest, restHashes)
+  const { systemMessages, rest } = splitPromptMessages(body?.messages)
+  const contextHash = digest(JSON.stringify([body.user, systemMessages, body.tools, body.tool_choice]))
+  const restHashes = rest.map(stateMessageHash)
+  const match = findStatefulMatch(auth, modelId, contextHash, rest, restHashes)
   let activeEntry
   let reuseAttempt = false
   let payload
@@ -2463,6 +2343,7 @@ async function chatCompletionsInner(auth, body, signal, control) {
         if (!cid) return openAiErrorResponse(502, "StepFun Studio 没有返回会话编号", "studio_no_conversation")
         cid = String(cid)
       } catch (error) {
+        if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
         if (error?.signIn === "expired" || error?.httpStatus === 401) {
           return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
         }
@@ -2474,7 +2355,7 @@ async function chatCompletionsInner(auth, body, signal, control) {
           }
           continue
         }
-        return openAiErrorResponse(error?.httpStatus ?? 502, error?.message ?? "StepFun Studio 建会话失败", error?.bizCode)
+        return openAiErrorResponse(studioErrorStatus(error), error?.message ?? "StepFun Studio 建会话失败", error?.bizCode)
       }
     }
 
@@ -2523,8 +2404,9 @@ async function chatCompletionsInner(auth, body, signal, control) {
         if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
         return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
       }
-      cleanupConversation(auth, cid, undefined, true)
+      await cleanupConversation(auth, cid, undefined, true)
       cid = undefined
+      if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
       if (error?.signIn === "expired") {
         return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
       }
@@ -2542,8 +2424,24 @@ async function chatCompletionsInner(auth, body, signal, control) {
     if (!upstream.ok) {
       const errorBody = await readJson(upstream).catch(() => undefined)
       const code = errorBody?.biz_code || errorBody?.code
-      const status = studioErrorStatus(undefined, errorBody)
       const message = studioErrorMessage(errorBody, `StepFun Studio 返回 HTTP ${upstream.status}`)
+      const error = { httpStatus: upstream.status, bizCode: code, message }
+      const status = studioErrorStatus(error)
+      if (status === 429) {
+        // 限流发生在生成之前。保留已匹配的会话，避免重试用尽后又重放全部历史。
+        if (!reuseAttempt) await cleanupConversation(auth, cid, undefined, false)
+        if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
+          try {
+            await pause(retryDelayMs(attempt), signal)
+            continue
+          } catch {
+            // 取消等待时也要归还复用中的会话。
+          }
+        }
+        if (activeEntry) activeEntry.busy = false
+        if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
+        return openAiErrorResponse(429, message, code || "STUDIO_RATE_LIMITED")
+      }
       if (reuseAttempt) {
         if (upstream.status === 401) {
           const old = activeEntry
@@ -2558,19 +2456,6 @@ async function chatCompletionsInner(auth, body, signal, control) {
           censorFallbackUsed = true
           moveSystemPromptIntoContent(payload)
           applyPayload(payload)
-          continue
-        }
-        const rateLimited = code === "STUDIO_RATE_LIMITED" || upstream.status === 429
-        if (rateLimited && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
-          try {
-            await pause(retryDelayMs(attempt), signal)
-          } catch {
-            const old = activeEntry
-            activeEntry = undefined
-            reuseAttempt = false
-            if (old) removeStatefulEntry(auth, old, false)
-            return openAiErrorResponse(499, "请求已取消", "aborted")
-          }
           continue
         }
         if (!reuseFallbackUsed && !signal?.aborted) {
@@ -2622,15 +2507,6 @@ async function chatCompletionsInner(auth, body, signal, control) {
           continue
         }
       }
-      const rateLimited = code === "STUDIO_RATE_LIMITED" || upstream.status === 429
-      if (rateLimited && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
-        try {
-          await pause(retryDelayMs(attempt), signal)
-        } catch {
-          return openAiErrorResponse(499, "请求已取消", "aborted")
-        }
-        continue
-      }
       return openAiErrorResponse(status === 200 ? 502 : status, message, typeof code === "string" ? code : undefined)
     }
     if (!upstream.body) {
@@ -2647,16 +2523,17 @@ async function chatCompletionsInner(auth, body, signal, control) {
   }
 
   const session = {
-    commit() {
+    commit(message) {
+      const hashes = [...restHashes, stateMessageHash(message)]
       if (activeEntry) {
         if (censoredPromptApplied) activeEntry.omitSystemPrompt = true
-        commitStatefulEntry(auth, activeEntry, restHashes)
+        commitStatefulEntry(auth, activeEntry, hashes)
       } else {
         addStatefulEntry(auth, {
           cid,
-          site: siteOf(auth),
           modelId,
-          hashes: restHashes,
+          contextHash,
+          hashes,
           updatedAt: nowImpl(),
           busy: false,
           omitSystemPrompt: censoredPromptApplied,
@@ -2672,174 +2549,82 @@ async function chatCompletionsInner(auth, body, signal, control) {
     },
   }
 
-  // 3a. 非流式：把 SSE 收集成一条完成的 chat.completion
-  if (body?.stream !== true) {
-    const id = `chatcmpl-${randomBytes(12).toString("hex")}`
-    const created = Math.floor(Date.now() / 1000)
-    let text = ""
-    let reasoning = ""
-    let finalStatus
-    let usage
+  const readReply = async (activeSignal, onDelta) => {
     let messageId
-    let interceptedNative = false
-    const toolCalls = []
-    const completionParts = []
-    const localTools = new Set(Array.isArray(payload.toolNames) ? payload.toolNames : [])
-    const nativeBlocks = new Map()
-    const parser = payload.hasTools
-      ? createToolCallStreamParser({
-          onContent: (chunk) => {
-            text += chunk
-            completionParts.push(chunk)
-          },
-          onToolCall: (call) => {
-            toolCalls.push(call)
-            completionParts.push(call.name, call.arguments)
-          },
-          localToolNames: payload.toolNames,
-        })
-      : null
-    const finalizeNative = () => {
-      if (!nativeBlocks.size) return false
-      const calls = [...nativeBlocks.entries()]
-        .sort((a, b) => Number(a[0]) - Number(b[0]))
-        .map(([, call]) => ({ name: call.name, arguments: call.args && call.args.trim() ? call.args.trim() : "{}" }))
-      nativeBlocks.clear()
-      for (const call of calls) {
-        toolCalls.push(call)
-        completionParts.push(call.name, call.arguments)
-      }
-      interceptedNative = true
-      return true
-    }
+    let committed = false
     try {
-      for await (const { type, data } of readEvents(upstream, signal)) {
-        if (type === "message_start") messageId = data.message_id
-        else if (type === "tool_call_start") {
-          const name = typeof data.tool_name === "string" ? data.tool_name : ""
-          if (localTools.has(name)) {
-            const key = data.block_index ?? nativeBlocks.size
-            nativeBlocks.set(key, {
-              name,
-              args: typeof data.arguments_json === "string" ? data.arguments_json : "",
-            })
-          }
-        } else if (type === "tool_call_delta") {
-          const call = nativeBlocks.get(data.block_index)
-          if (call) {
-            const piece = data.progress_text ?? data.delta ?? data.arguments_json ?? ""
-            if (typeof piece === "string") call.args += piece
-          }
-        } else if (
-          nativeBlocks.size > 0 &&
-          (type === "text_delta" || type === "message_stop" || type === "done" || type === "final" || type === "error")
-        ) {
-          finalizeNative()
-          if (type === "done") finalStatus = data.final_status
-          break
-        } else if (type === "reasoning_delta" && typeof data.delta === "string") {
-          reasoning += data.delta
-          completionParts.push(data.delta)
-        } else if (type === "text_delta" && typeof data.delta === "string") {
-          if (parser) parser.push(data.delta)
-          else {
-            text += data.delta
-            completionParts.push(data.delta)
-          }
-        } else if (type === "final") usage = usageOf(data.usage)
-        else if (type === "error") throw new Error(String(data.message ?? data.error ?? "StepFun Studio 返回了错误"))
-        else if (type === "done") {
-          finalStatus = data.final_status
-          break
-        }
+      const reply = await readStudioReply({
+        upstream, signal: activeSignal, payload, onDelta, promptText, cachedPromptTokens,
+        onStart: (id) => { messageId = id },
+      })
+      activeSignal?.throwIfAborted()
+      if (reply.reusable) {
+        session.commit(reply.message)
+        committed = true
       }
-    } catch (error) {
-      session.discard()
-      cleanupConversation(auth, cid, messageId, true)
-      return openAiErrorResponse(502, streamInterruptedMessage(error, text + reasoning), "studio_stream_error")
+      return reply
+    } finally {
+      if (!committed) {
+        session.discard()
+        await cleanupConversation(auth, cid, messageId, true)
+      }
     }
-    // finalStatus 只在收到 done 事件时才有值
-    if (parser && !interceptedNative) parser.finish({ complete: finalStatus === "MESSAGE_STATUS_SUCCESS" })
-    if (!usage && (toolCalls.length || interceptedNative)) {
-      usage = estimateUsage(promptText, completionParts, cachedPromptTokens)
-    }
-    if (!interceptedNative && !isFailedFinalStatus(finalStatus)) {
-      session.commit()
-    } else {
-      session.discard()
-      cleanupConversation(auth, cid, messageId, true)
-    }
-    const message = { role: "assistant", content: text }
-    if (reasoning) message.reasoning_content = reasoning
-    if (toolCalls.length) {
-      message.tool_calls = toolCalls.map((call) => ({
-        id: `call_${randomBytes(12).toString("hex")}`,
-        type: "function",
-        function: { name: call.name, arguments: call.arguments },
-      }))
-    }
-    return new Response(
-      JSON.stringify({
-        id,
-        object: "chat.completion",
-        created,
-        model: modelId,
-        choices: [
-          {
-            index: 0,
-            message,
-            finish_reason: toolCalls.length ? "tool_calls" : finishReasonOf(finalStatus),
-          },
-        ],
-        usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-      }),
-      { status: 200, headers: { "content-type": "application/json; charset=utf-8" } },
-    )
   }
 
-  // 3b. 流式：转成 OpenAI chat.completion.chunk SSE
-  control.handoff()
-  return new Response(
-    createOpenAIStream({
-      auth,
-      upstream,
-      modelName: modelId,
-      cid,
-      signal,
-      toolsEnabled: payload.hasTools,
-      localToolNames: payload.toolNames,
-      promptText,
-      cachedPromptTokens,
-      releaseSlot: control.release,
-      onDone: () => session.commit(),
-      onFailed: () => session.discard(),
-    }),
-    {
-      status: 200,
+  const meta = {
+    id: "chatcmpl-" + randomBytes(12).toString("hex"),
+    object: body.stream === true ? "chat.completion.chunk" : "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: modelId,
+  }
+  if (body.stream === true) {
+    const stream = createOpenAIStream({ meta, signal, readReply, releaseSlot: control.release })
+    control.handoff()
+    return new Response(stream, {
       headers: {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
       },
-    },
-  )
+    })
+  }
+  try {
+    const { message, usage, finishReason } = await readReply(signal)
+    return Response.json({
+      ...meta,
+      choices: [{ index: 0, message, finish_reason: finishReason }],
+      usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    })
+  } catch (error) {
+    if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
+    return openAiErrorResponse(502, error.message, error.studioCode ?? "studio_stream_error")
+  }
 }
 
 function makeFetch(auth) {
   return async (input, init = {}) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input?.url ?? ""
     const method = String(init?.method ?? input?.method ?? "GET").toUpperCase()
+    const signal = init.signal ?? input?.signal
     try {
-      if (method === "POST" && url.endsWith("/chat/completions")) {
-        const rawBody = typeof init.body === "string" ? init.body : await new Response(init.body).text()
-        const body = rawBody ? JSON.parse(rawBody) : {}
-        return await chatCompletions(auth, body, init.signal)
+      if (method === "POST" && /\/chat\/completions\/?$/.test(url.split(/[?#]/, 1)[0])) {
+        signal?.throwIfAborted()
+        const source = init.body === undefined && input instanceof Request ? input : new Response(init.body)
+        const rawBody = await source.text()
+        let body
+        try {
+          body = rawBody ? JSON.parse(rawBody) : {}
+        } catch {
+          return openAiErrorResponse(400, "请求体必须是合法 JSON", "invalid_json")
+        }
+        return await chatCompletions(auth, body, signal)
       }
       return new Response(
         JSON.stringify({ error: { message: "stepfun-studio 插件不提供这个端点", type: "invalid_request_error" } }),
         { status: 404, headers: { "content-type": "application/json; charset=utf-8" } },
       )
     } catch (error) {
+      if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
       return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
     }
   }
