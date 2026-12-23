@@ -19,7 +19,7 @@ Studio 的「专属创作额度」（订阅套餐附带的 40%）只走 Studio �
 
 ## 安装与登录
 
-### 本地开发版 0.5.6
+### 本地开发版 0.5.7
 
 基于 [社区插件 0.5.4](https://github.com/magpie-community/plugins/tree/84097c255a8322f97da46c38643e2d8303bd3777/packages/stepfun-studio) 开发，沿用独立包名 `magpie-stepfun-studio`。两台电脑可使用同一份解压后的源码，各自在本机登录。不要复制账号凭据。
 
@@ -27,10 +27,11 @@ Studio 的「专属创作额度」（订阅套餐附带的 40%）只走 Studio �
 
 ```sh
 magpie plugin add ./magpie-stepfun-studio
+magpie plugin use ./magpie-stepfun-studio stepfun-studio
 magpie plugin login stepfun-studio
 ```
 
-本地版与社区版共用 `stepfun-studio` 供应商标识，同时只启用一个版本。要使用社区发布版，可从 Magpie 插件列表安装 `@magpie-community/opencode-stepfun-studio-auth`。
+本地版与社区版共用 `stepfun-studio` 供应商标识。已登录的电脑可跳过登录命令。两个版本同时安装时，用 `magpie plugin list` 检查实际服务路径。若社区包以 `@latest` 安装，可用 `magpie plugin use @magpie-community/opencode-stepfun-studio-auth@latest stepfun-studio` 切回。
 
 登录优先读取本机 StepCode 的 Oasis 登录（`~/.stepcode/step-login.json`），没有时走浏览器 `cli-login`。凭据保存在 magpie 的插件凭据里（`plugin-auth.json`），不会上传；access token 过期时自动续期并写回。本机 `~/.stepcode/` 下的文件只读，续期结果只写回 magpie 自己的凭据，不会修改或覆盖它们。
 
@@ -101,6 +102,8 @@ Studio 单次请求体上限约 1 MiB，插件按 JSON 转义后的 UTF-8 字节
 
 ## 短回复与异常结束
 
+- **0.5.7 的工具调用恢复**。如果 Studio 正常结束且仅输出了一条格式损坏的本地 JSON 调用，插件会核对开头的工具名、允许列表和实际用量。没有正文、原生工具或其他调用，且至少还剩 128 个输出 token 时，允许在同一 Studio 会话中追加一次格式重写。重写会消耗额外的输入额度和时间，两轮合计沿用原输出上限。
+- 仅接受重写后完整的单个 JSON 对象，工具名必须相同，参数必须是对象，拒绝重复键。重写结果仍需通过客户端的工具定义校验和权限检查。成功时合并两次用量。隐藏的重写轮不进入后续会话缓存，下一轮按客户端历史重建。截断、取消或失败的生成不会触发重写。
 - 输出上限不超过 128 tokens 且没有设置推理强度时，插件请求 `thinking: false`。实测 Studio 仍可能用完预算却不返回正文。短回复可以先试 512 tokens，工具调用可以先试 1024 tokens。`max_completion_tokens` 优先于 `max_tokens`，显式的 `reasoning_effort` 或 `reasoning.effort` 仍然生效。
 - **0.5.6 的截断判断**。Studio 有时在输出用尽时仍返回 `MESSAGE_STATUS_SUCCESS`。插件会比对 `final` 事件中的实际输出用量和发给 Studio 的上限。达到上限就按可能截断处理，即使输出恰好完整也会采用这个保守判断。估算用量不参与判断。
 - 达到上限且已有正文时保留正文，返回 `finish_reason: length`。没有可用正文时报告 `studio_output_limit`，非流式返回 HTTP 400，已开始的流返回错误事件。插件不会自行放大预算或重发。被截断、被过滤和中断的轮次不进入会话缓存，也不会发出本地工具调用。

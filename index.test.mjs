@@ -700,7 +700,7 @@ function streamSseEnding(deltas, status) {
 
 function statefulFixture({ onStream } = {}) {
   const login = { accessToken: "a", refreshToken: "r", deviceId: "d", appId: "10300" }
-  const state = { createCount: 0, deleteCount: 0, stopCount: 0, streamBodies: [] }
+  const state = { createCount: 0, deleteCount: 0, stopped: [], streamBodies: [] }
   const fetchMock = async (url, init = {}) => {
     const u = String(url)
     if (u.includes("CreateConversation")) {
@@ -712,7 +712,7 @@ function statefulFixture({ onStream } = {}) {
       return jsonResponse({})
     }
     if (u.includes("StopRun")) {
-      state.stopCount += 1
+      state.stopped.push(JSON.parse(init.body).message_id)
       return jsonResponse({})
     }
     if (u.includes("/studio/stream")) {
@@ -745,6 +745,156 @@ const firstTurn = [{ role: "user", content: "q1" }]
 const nextTurn = [...firstTurn, { role: "assistant", content: "ok" }, { role: "user", content: "q2" }]
 const readTool = { type: "function", function: { name: "Read" } }
 
+const editTool = { type: "function", function: { name: "Edit" } }
+const brokenEdit = '{"name":"Edit","arguments":{"file_path":"a.js","new_string":"return "tea""}}'
+const fixedEdit = { name: "Edit", arguments: { file_path: "a.js", new_string: 'return "tea"' } }
+const editRequest = { model: "step-5", messages: firstTurn, tools: [readTool, editTool], max_tokens: 512 }
+const editReply = (text, count = 60) => studioSuccessWithUsage(count, ["text_delta", { delta: text }])
+
+for (const stream of [false, true]) {
+  test('a malformed local Edit can be regenerated exactly once before dispatch, stream=' + stream, async () => {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: (_, st) => st.streamBodies.length === 1
+        ? studioSuccessWithUsage(100, ["reasoning_delta", { delta: "editing" }], ["text_delta", { delta: brokenEdit }])
+        : editReply(JSON.stringify(fixedEdit)),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, { ...editRequest, stream })
+      assert.doesNotMatch(res.text, /studio_invalid_tool_call/)
+      assert.equal(state.streamBodies.length, 2)
+      const [first, retry] = state.streamBodies
+      assert.equal(retry.conversation_id, first.conversation_id)
+      assert.equal(retry.chat.model.config.max_tokens, 412)
+      assert.match(retry.chat.content, /Edit/)
+      assert.doesNotMatch(retry.chat.content, /tea/)
+      assert.equal(state.deleteCount, 1)
+      assert.equal(state.stopped.length, 0)
+      const frames = stream
+        ? res.text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)))
+        : [JSON.parse(res.text)]
+      const calls = frames.flatMap(f => (f.choices[0]?.delta ?? f.choices[0]?.message)?.tool_calls ?? [])
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].function.name, "Edit")
+      assert.deepEqual(JSON.parse(calls[0].function.arguments), fixedEdit.arguments)
+      const usage = frames.at(-1).usage
+      assert.equal(usage.completion_tokens, 160)
+      assert.equal(usage.prompt_tokens, 4128)
+      assert.equal(usage.total_tokens, 4288)
+      assert.match(res.text, /"finish_reason":"tool_calls"/)
+    })
+  })
+}
+
+test("regeneration rejects changed names, duplicate keys, multiple calls, prose and invalid JSON", async () => {
+  const good = JSON.stringify(fixedEdit)
+  for (const text of [
+    '{"name":"Read","arguments":{"file_path":"b.js"}}',
+    '{"name":"Edit","arguments":{"file_path":"a","file_path":"b"}}',
+    good + good, "ok " + good, brokenEdit, good.slice(0, -1), '{"name":"Edit"}',
+  ]) {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: (_, st) => editReply(st.streamBodies.length === 1 ? brokenEdit : text),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, { ...editRequest, stream: true })
+      assert.match(res.text, /studio_invalid_tool_call/)
+      assert.doesNotMatch(res.text, /"tool_calls"|tea|b\.js/)
+      assert.equal(state.streamBodies.length, 2)
+      assert.equal(state.deleteCount, 1)
+    })
+  }
+})
+
+test("an incomplete, disallowed, mixed or ambiguous first response must not start regeneration", async () => {
+  for (const makeReply of [
+    () => editReply(brokenEdit.replace('"Edit"', '"Other"')),
+    () => editReply(brokenEdit + brokenEdit),
+    () => editReply("```json\n" + brokenEdit + "\n" + brokenEdit + "\n```"),
+    () => editReply('{"name":"Edit","arguments":{},"function":{"name":"Other","arguments":{}}}'),
+    () => editReply('{"name":"Edit","arguments":{"file_path":"a.js","new_string":"cut'),
+    () => editReply('note ' + brokenEdit),
+    () => editReply(brokenEdit, 512),
+    () => editReply(brokenEdit, 385),
+    () => editReply(brokenEdit, 0),
+    () => new Response(streamSseEnding([brokenEdit], "MESSAGE_STATUS_SUCCESS")),
+    () => new Response(streamSseEnding([brokenEdit], "MESSAGE_STATUS_PARTIAL")),
+    () => new Response(streamSseEnding([brokenEdit], undefined)),
+    () => studioSuccessWithUsage(40, ["tool_call_start", { tool_name: "remote" }], ["text_delta", { delta: brokenEdit }]),
+  ]) {
+    const { login, state, fetchMock } = statefulFixture({ onStream: makeReply })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, editRequest)
+      assert.doesNotMatch(res.text, /"tool_calls"/)
+      assert.equal(state.streamBodies.length, 1)
+    })
+  }
+})
+
+test("regeneration with 128 tokens left disables default thinking but preserves explicit effort", async () => {
+  for (const reasoning_effort of [undefined, "high"]) {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: (_, st) => st.streamBodies.length === 1 ? editReply(brokenEdit, 384) : editReply(JSON.stringify(fixedEdit)),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, { ...editRequest, reasoning_effort })
+      assert.equal(res.status, 200)
+      const config = state.streamBodies[1].chat.model.config
+      assert.equal(config.max_tokens, 128)
+      assert.equal(config.thinking, Boolean(reasoning_effort))
+    })
+  }
+})
+
+test("regeneration honors the remaining limit, native events, failures and HTTP status", async () => {
+  const good = JSON.stringify(fixedEdit)
+  for (const [reply, status, code] of [
+    [() => editReply(good, 452), 502, "studio_invalid_tool_call"],
+    [() => new Response(streamSseEnding([good], "MESSAGE_STATUS_SUCCESS")), 502, "studio_invalid_tool_call"],
+    [() => new Response(streamSseEnding([good], "MESSAGE_STATUS_CANCELLED")), 502, "studio_stream_error"],
+    [() => studioSuccessWithUsage(40, ["tool_call_start", { tool_name: "Edit" }], ["text_delta", { delta: good }]), 502, "studio_invalid_tool_call"],
+    [() => jsonResponse({ biz_code: "STUDIO_RATE_LIMITED" }, 429), 429, "STUDIO_RATE_LIMITED"],
+  ]) {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: (_, st) => st.streamBodies.length === 1 ? editReply(brokenEdit) : reply(),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, editRequest)
+      assert.equal(res.status, status)
+      assert.equal(JSON.parse(res.text).error.code, code)
+      assert.equal(state.streamBodies.length, 2)
+      assert.equal(state.deleteCount, 1)
+    })
+  }
+})
+
+test("cancelling regeneration stops only its own message and discards the conversation", async () => {
+  let started
+  const pending = new Promise(resolve => { started = resolve })
+  const { login, state, fetchMock } = statefulFixture({
+    onStream: (_, st) => st.streamBodies.length === 1 ? editReply(brokenEdit) : new Response(new ReadableStream({
+      start(controller) {
+        const chunk = events(["message_start", { message_id: "repair" }]) + "\n\n"
+        controller.enqueue(new TextEncoder().encode(chunk))
+      },
+      pull() { started() },
+    })),
+  })
+  await withHooks({ fetch: fetchMock }, async () => {
+    const loader = await _internal.createPlugin().auth.loader(async () => ({ key: "cancel-repair", metadata: { login } }))
+    const abort = new AbortController()
+    const task = loader.fetch("https://example.test/v1/chat/completions", {
+      method: "POST", signal: abort.signal, body: JSON.stringify(editRequest),
+    })
+    await pending
+    await new Promise(resolve => setTimeout(resolve, 0))
+    abort.abort()
+    assert.equal((await task).status, 499)
+    assert.deepEqual(state.stopped, ["repair"])
+    assert.equal(state.streamBodies.length, 2)
+    assert.equal(state.deleteCount, 1)
+  })
+})
+
 function events(...items) {
   return items.map(([type, data]) => "data: " + JSON.stringify({ type, data })).join("\r\n\r\n")
 }
@@ -775,7 +925,7 @@ for (const stream of [false, true]) {
       assert.match(res.text, /"finish_reason":"length"/)
       assert.match(res.text, /"content":"ok"/)
       assert.match(res.text, /"completion_tokens":128/)
-      assert.equal(state.stopCount, 0)
+      assert.equal(state.stopped.length, 0)
       assert.equal(state.deleteCount, 1)
       await send(nextTurn)
       assert.equal(state.createCount, 2)
@@ -795,7 +945,7 @@ for (const stream of [false, true]) {
       assert.equal(state.streamBodies[0].chat.model.config.max_tokens, 64)
       assert.equal(state.streamBodies.length, 1)
       assert.equal(state.deleteCount, 1)
-      assert.equal(state.stopCount, 0)
+      assert.equal(state.stopped.length, 0)
     })
   })
 
@@ -810,7 +960,7 @@ for (const stream of [false, true]) {
         const res = await callPluginFetch(login, fetchMock, toolRequest)
         assert.match(res.text, /studio_output_limit/)
         assert.doesNotMatch(res.text, /"tool_calls"/)
-        assert.equal(state.stopCount, 0)
+        assert.equal(state.stopped.length, 0)
         assert.equal(state.deleteCount, 1)
       })
     }
@@ -869,7 +1019,7 @@ for (const stream of [false, true]) {
       const res = await callPluginFetch(login, fetchMock, toolRequest)
       assert.match(res.text, /"finish_reason":"tool_calls"/)
       assert.doesNotMatch(res.text, /extra upstream text/)
-      assert.equal(state.stopCount, 0)
+      assert.equal(state.stopped.length, 0)
       assert.equal(state.deleteCount, 1)
     })
   })
@@ -1103,12 +1253,7 @@ test("cancelling a stream tears down its reader, stops the run and releases its 
       cancel() { cancelled += 1 },
     })),
   })
-  const stopped = []
-  const fetch = (url, init) => {
-    if (String(url).includes("StopRun")) stopped.push(JSON.parse(init.body).message_id)
-    return fetchMock(url, init)
-  }
-  await withHooks({ fetch }, async () => {
+  await withHooks({ fetch: fetchMock }, async () => {
     const loader = await _internal.createPlugin().auth.loader(async () => ({ key: "cancel-test", metadata: { login } }))
     const send = (signal) => loader.fetch("https://example.test/v1/chat/completions", {
       method: "POST", signal, body: JSON.stringify({ model: "step-5", stream: true, messages: firstTurn }),
@@ -1130,7 +1275,7 @@ test("cancelling a stream tears down its reader, stops the run and releases its 
     const nextResponse = await next
     assert.equal(nextResponse.status, 200)
     assert.equal(state.deleteCount, 1)
-    assert.deepEqual(stopped, ["m1"])
+    assert.deepEqual(state.stopped, ["m1"])
     assert.equal(cancelled, 1)
     await Promise.all([...readers.slice(1).map((reader) => reader.cancel()), nextResponse.body.cancel()])
     await new Promise((resolve) => setTimeout(resolve, 0))

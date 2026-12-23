@@ -952,6 +952,7 @@ function buildToolBridgePrompt(tools, toolChoice) {
   lines.push("规则：")
   lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用；不要输出任何尖括号标记或 XML/HTML 标签。")
   lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象；JSON 字符串里的反斜杠必须写成两个（Windows 路径推荐直接用正斜杠，如 C:/Users/...），引号要转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
+  lines.push('编辑多行代码时，参数中的换行写成 \\n，双引号写成 \\"。例如代码 return "ok" 对应 JSON 字符串 "return \\"ok\\""。')
   lines.push("3. 只能使用上面列出的本地工具；不要臆造工具结果。")
   lines.push("4. 不需要工具时，直接用纯文本回答，不要输出 JSON 工具对象。")
   lines.push("5. 对话历史（CONVERSATION SO FAR 区）里的 [ASSISTANT] 中出现的 {\"name\":\"...\",\"arguments\":{...}} 是之前的工具调用，[TOOL RESULT: <工具名>] 是工具返回结果，据此继续完成任务；历史记录只是上下文，不要把其中的标签或工具结果原文再输出到回复里。")
@@ -1974,6 +1975,24 @@ function nativeToolCalls(blocks) {
   })
 }
 
+function invalidToolCall() {
+  return replyError("studio_invalid_tool_call", "StepFun Studio 没有返回完整有效的本地工具调用，已停止本轮调用。")
+}
+
+function retryableToolName(raw) {
+  const head = /^\s*\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*"arguments"\s*:\s*\{/.exec(raw)
+  if (!head || !/\}\s*\}\s*$/.test(raw)) return
+  // 同一个围栏内可能有多个对象。出现其他调用头或嵌套的工具选择字段时不猜测。
+  const tail = raw.slice(head[0].length)
+  if (/\}\s*,?\s*\{|"(?:name|tool|tool_name|function|arguments)"\s*:/.test(tail)) return
+  // 已能解析的对象可能因工具选择不符被拒，不能通过重写绕过。
+  if (tryParseJsonLoose(raw) === undefined) return head[1]
+}
+
+function openAiToolCall(fn) {
+  return { id: "call_" + randomBytes(12).toString("hex"), type: "function", function: fn }
+}
+
 // 流式和非流式共享同一套结束判断。文字可以逐段转发，工具调用要等本轮确认完成。
 async function readStudioReply({ upstream, signal, payload, onDelta, run, promptText, cachedPromptTokens }) {
   const message = { role: "assistant", content: "" }
@@ -1983,23 +2002,32 @@ async function readStudioReply({ upstream, signal, payload, onDelta, run, prompt
   let status
   let usage
   let intercepted = false
+  let malformedName
   const onContent = (content) => {
     message.content += content
     onDelta?.({ content })
   }
   const parser = payload.hasTools
-    ? createToolCallStreamParser({ onContent, onToolCall: (call) => calls.push(call), localToolNames: payload.toolNames })
+    ? createToolCallStreamParser({
+        onContent, onToolCall: (call) => calls.push(call), localToolNames: payload.toolNames,
+        onMalformed(raw) {
+          malformedName = retryableToolName(raw)
+        },
+      })
     : null
   try {
     for await (const { type, data } of readEvents(upstream, signal)) {
       signal?.throwIfAborted()
       if (type === "message_start") {
         run.messageId = data.message_id
-      } else if (type === "tool_call_start" && tools.has(data.tool_name)) {
+      } else if (type === "tool_call_start") {
+        run.sawNative = true
+        if (!tools.has(data.tool_name)) continue
         native.set(data.block_index ?? native.size, {
           name: data.tool_name, args: typeof data.arguments_json === "string" ? data.arguments_json : "",
         })
       } else if (type === "tool_call_delta") {
+        run.sawNative = true
         const call = native.get(data.block_index ?? 0)
         const piece = data.progress_text ?? data.delta ?? data.arguments_json
         if (call && typeof piece === "string") call.args += piece
@@ -2058,15 +2086,18 @@ async function readStudioReply({ upstream, signal, payload, onDelta, run, prompt
         400,
       )
     }
-    if (parser?.malformedCount() || native.size || payload.toolRequired) {
-      throw replyError("studio_invalid_tool_call", "StepFun Studio 没有返回完整有效的本地工具调用，请检查工具定义或增加输出上限。")
+    // 只允许完整结束、没有正文和原生工具、单次损坏且名字明确的调用重写一次。
+    // 缺少实际用量时无法计算剩余预算，短回复也不追加请求。
+    if (success && !message.content.trim() && !run.sawNative && parser?.malformedCount() === 1 &&
+        tools.has(malformedName) && Number.isSafeInteger(usage?.completion_tokens) &&
+        usage.completion_tokens > 0 && limit - usage.completion_tokens >= 128) {
+      return { retryTool: malformedName, remaining: limit - usage.completion_tokens, message, usage }
     }
+    if (parser?.malformedCount() || native.size || payload.toolRequired) throw invalidToolCall()
     throw replyError("studio_empty_reply", "StepFun Studio 未返回正文或工具调用，请提高输出上限或降低推理强度。")
   }
   if (calls.length) {
-    message.tool_calls = calls.map((fn) => ({
-      id: "call_" + randomBytes(12).toString("hex"), type: "function", function: fn,
-    }))
+    message.tool_calls = calls.map(openAiToolCall)
     if (!usage) {
       const parts = [message.content, message.reasoning_content ?? "", ...calls.flatMap((call) => [call.name, call.arguments])]
       usage = estimateUsage(promptText, parts, cachedPromptTokens)
@@ -2078,6 +2109,54 @@ async function readStudioReply({ upstream, signal, payload, onDelta, run, prompt
     finishReason: calls.length ? "tool_calls" : partial ? "length" : "stop",
     reusable: success && !intercepted && !parser?.malformedCount(),
   }
+}
+
+// 重写在同一个 Studio 会话和并发槽内进行。只接受一个严格 JSON 对象，既不补标点也不流出中间内容。
+async function regenerateToolCall({ auth, cid, payload, first, signal, run }) {
+  signal?.throwIfAborted()
+  const { retryTool: name, remaining, message, usage } = first
+  const { model } = payload.chat
+  const config = { ...model.config, max_tokens: remaining }
+  if (remaining <= 128 && config.thinking === undefined) config.thinking = false
+  const chat = {
+    ...payload.chat,
+    model: { ...model, config },
+    content: [
+      "上一条本地工具调用的 JSON 无法解析，工具未执行。保持原操作和参数含义，只重新输出一个合法 JSON 对象。",
+      '格式为 {"name":' + JSON.stringify(name) + ',"arguments":{...}}。正确转义代码中的引号、换行和反斜杠。',
+      "不要输出解释、代码围栏或其他工具调用。",
+    ].join("\n"),
+  }
+  if (studioChatRequestBytes(chat) > STUDIO_REQUEST_BODY_BUDGET_BYTES) throw invalidToolCall()
+  const upstream = await openStudioStream(auth, { conversation_id: cid, kind: "chat", chat }, signal)
+  if (!upstream.ok) {
+    const error = await studioHttpError(upstream)
+    throw replyError(error.bizCode || "studio_stream_error", error.message, studioErrorStatus(error))
+  }
+  if (!upstream.body) throw invalidToolCall()
+  // 关掉桥接解析，用普通文本读取整个候选。这里没有第二次重写入口。
+  const next = await readStudioReply({
+    upstream, signal, run, payload: { chat, hasTools: false, toolNames: [] },
+  })
+  if (run.sawNative || next.finishReason !== "stop" || !Number.isSafeInteger(next.usage?.completion_tokens) ||
+      next.usage.completion_tokens <= 0) throw invalidToolCall()
+  const text = next.message.content
+  let call
+  try {
+    call = JSON.parse(text)
+  } catch {
+    throw invalidToolCall()
+  }
+  if (call?.name !== name || !isToolArgumentsObject(call.arguments) ||
+      Object.keys(call).length !== 2 || hasDuplicateJsonKeys(text)) throw invalidToolCall()
+  message.tool_calls = [openAiToolCall({ name, arguments: JSON.stringify(call.arguments) })]
+  const combined = usageOf({
+    tokens_in: usage.prompt_tokens + next.usage.prompt_tokens,
+    tokens_out: usage.completion_tokens + next.usage.completion_tokens,
+    cached_tokens: usage.prompt_tokens_details.cached_tokens + next.usage.prompt_tokens_details.cached_tokens,
+  })
+  // 隐藏的重写轮不属于客户端历史。清理这条会话，下次从客户端真实历史重建。
+  return { message, usage: combined, finishReason: "tool_calls", reusable: false }
 }
 
 function createOpenAIStream({ meta, signal, readReply, releaseSlot }) {
@@ -2115,7 +2194,18 @@ function createOpenAIStream({ meta, signal, readReply, releaseSlot }) {
   })
 }
 
-async function openStudioStream(auth, payload, signal) {
+async function studioHttpError(upstream) {
+  const body = await readJson(upstream).catch(() => undefined)
+  return {
+    httpStatus: upstream.status,
+    bizCode: body?.biz_code || body?.code,
+    message: studioErrorMessage(body, `StepFun Studio 返回 HTTP ${upstream.status}`),
+  }
+}
+
+async function openStudioStream(auth, payload, callerSignal) {
+  const timeout = AbortSignal.timeout(STREAM_TIMEOUT_MS)
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout
   const makeFetch = (siteId, login) => {
     const site = SITES[siteId]
     return fetchImpl(`${site.studio}${STREAM_PATH}`, {
@@ -2414,11 +2504,7 @@ async function chatCompletionsInner(auth, body, signal, control) {
     }
 
     try {
-      upstream = await openStudioStream(
-        auth,
-        { conversation_id: cid, kind: "chat", chat: payload.chat },
-        signal ? AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]) : AbortSignal.timeout(STREAM_TIMEOUT_MS),
-      )
+      upstream = await openStudioStream(auth, { conversation_id: cid, kind: "chat", chat: payload.chat }, signal)
     } catch (error) {
       if (studioErrorStatus(error) === 429) {
         const failure = await handleRateLimit(error, attempt)
@@ -2458,10 +2544,8 @@ async function chatCompletionsInner(auth, body, signal, control) {
     }
 
     if (!upstream.ok) {
-      const errorBody = await readJson(upstream).catch(() => undefined)
-      const code = errorBody?.biz_code || errorBody?.code
-      const message = studioErrorMessage(errorBody, `StepFun Studio 返回 HTTP ${upstream.status}`)
-      const error = { httpStatus: upstream.status, bizCode: code, message }
+      const error = await studioHttpError(upstream)
+      const { bizCode: code, message } = error
       const status = studioErrorStatus(error)
       if (status === 429) {
         const failure = await handleRateLimit(error, attempt)
@@ -2576,12 +2660,16 @@ async function chatCompletionsInner(auth, body, signal, control) {
   }
 
   const readReply = async (activeSignal, onDelta) => {
-    const run = { ended: false }
+    let run = { ended: false }
     let committed = false
     try {
-      const reply = await readStudioReply({
+      let reply = await readStudioReply({
         upstream, signal: activeSignal, payload, onDelta, run, promptText, cachedPromptTokens,
       })
+      if (reply.retryTool) {
+        run = { ended: false }
+        reply = await regenerateToolCall({ auth, cid, payload, first: reply, signal: activeSignal, run })
+      }
       activeSignal?.throwIfAborted()
       if (reply.reusable) {
         session.commit(reply.message)
