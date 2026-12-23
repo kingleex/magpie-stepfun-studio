@@ -19,23 +19,23 @@ Studio 的「专属创作额度」（订阅套餐附带的 40%）只走 Studio �
 
 ## 安装与登录
 
-从 GitHub 安装：
+从社区列表安装：
 
 ```sh
-magpie plugin add github:kingleex/magpie-stepfun-studio
+magpie plugin add @magpie-community/opencode-stepfun-studio-auth
 magpie plugin login stepfun-studio
 ```
 
-本地开发版：
+也可以在 magpie 窗口的 Plugins 页找到 StepFun Studio 后安装。GitHub 源码版：`magpie plugin add github:kingleex/magpie-stepfun-studio`。
 
-```sh
-magpie plugin add ./magpie-stepfun-studio
-magpie plugin login stepfun-studio
-```
+登录优先读取本机 StepCode 的 Oasis 登录（`~/.stepcode/step-login.json`），没有时走浏览器 `cli-login`。凭据保存在 magpie 的插件凭据里（`plugin-auth.json`），不会上传；access token 过期时自动续期并写回。本机 `~/.stepcode/` 下的文件只读，续期结果只写回 magpie 自己的凭据，不会修改或覆盖它们。
 
-仓库带 `magpie-plugin` 话题，也会出现在 magpie 的 Plugins → Discover → Unofficial（分享链接：`https://usemagpie.ai/p/github/kingleex/magpie-stepfun-studio`）。
+## 与 StepCode 插件的区别
 
-magpie 窗口里在 Plugins 页添加这个文件夹后点登录也可以。
+同一个 StepFun 账号可以同时用两个插件，它们登录的服务和额度不同：
+
+- **本插件（`stepfun-studio`）**：登进 StepFun Studio 网页会话（Oasis），调用 `studio.stepfun.com` 的 `/api/stdhttp/v1/studio/stream`，使用 Studio 的专属创作额度（套餐 40%）和 Studio 免费额度，并用提示词桥接模拟 Claude Code / OpenCode 的本地工具调用。
+- **StepCode 插件（`stepcode`）**：复用 StepCode 客户端登录，调用 StepCode / Step Plan 的 `/step_plan/v1` API，使用 StepCode 活动额度与 Step Plan 额度，走官方原生工具调用。
 
 登录成功后，magpie 的模型列表里会出现：
 
@@ -119,13 +119,15 @@ Studio 的 `/studio/stream` 单次请求体上限实测是 1 MiB，超过会直�
 - 用套餐的网页创作额度驱动第三方客户端，是否被 StepFun 的服务条款允许由使用者自行判断；账号被限制、额度被收回等后果由使用者自行承担。
 - 和社区里的 StepCode 插件一样，它模拟的是第一方网页/客户端会话，不是官方 API。
 
-## 开发
+## 开发与测试
 
 ```sh
 node --check index.mjs
-node --test
-# 或用 Bun + 隔离 HOME 跑（不碰真实账号与网络）：
+bun test
+# 或者用隔离的 HOME 跑，不碰真实账号与网络请求：
 HOME=$(mktemp -d) bun test
 ```
+
+测试全部使用本地 mock（网络与文件系统通过测试钩子替换），不访问 Studio 真实接口、不读写真实 `~/.stepcode`，覆盖 Oasis 登录/续期（含本机 StepCode 文件缺失/损坏且确认不会被改写）、SSE 解析、工具调用桥接解析、模型与额度归一化、错误处理以及 CENSORED/限流回退。
 
 修改后 magpie 窗口里把 Plugins 页的这个插件关掉再打开即可重新加载（命令行调用会启动独立的插件宿主，自动读最新代码）。
