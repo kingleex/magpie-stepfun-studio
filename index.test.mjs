@@ -882,6 +882,29 @@ test("all tool syntaxes respect the supplied tools", () => {
   assert.deepEqual(calls, ["Read"])
 })
 
+test("every two-part split of a tool call preserves the surrounding text and one exact call", () => {
+  const args = '{"file_path":"测试.md"}'
+  const json = '{"name":"Read","arguments":' + args + '}'
+  for (const wrapped of [
+    json, "<<<TOOL_CALL>>>" + json + "<<<END_TOOL_CALL>>>", "```json\n" + json + "\n```",
+    "<tool_call_abcd><function=Read><parameter=arguments>" + args + "</parameter></function></tool_call_abcd>",
+  ]) {
+    const sample = "intro\n" + wrapped + "\nend"
+    for (let cut = 1; cut < sample.length; cut += 1) {
+      const parts = []
+      const calls = []
+      const parser = _internal.createToolCallStreamParser({
+        localToolNames: ["Read"], onContent: (s) => parts.push(s), onToolCall: (call) => calls.push(call),
+      })
+      parser.push(sample.slice(0, cut))
+      parser.push(sample.slice(cut))
+      parser.finish({ complete: true })
+      assert.deepEqual(calls, [{ name: "Read", arguments: args }], "split at " + cut)
+      assert.equal(parts.join(""), "intro\n\nend", "split at " + cut)
+    }
+  }
+})
+
 test("short replies leave room for text without overriding explicit reasoning settings", () => {
   const config = (options) => _internal.studioChatFromRequest({ model: "step-5", messages: firstTurn, ...options }).chat.model.config
   for (const max_tokens of [16, 64, 128]) {
@@ -1024,6 +1047,36 @@ test("a bare HTTP 429 remains a rate limit and a depleted quota is not retried",
   }
 })
 
+test("a plain text concurrency limit retries without replaying history on a new conversation", async () => {
+  const { login, state, fetchMock } = statefulFixture({
+    onStream: (_, st) => st.streamBodies.length === 2
+      ? new Response("concurrency reached, current: 21, limit: 12", { status: 502 }) : undefined,
+  })
+  await withHooks({ fetch: fetchMock, retryDelayMs: 0 }, async () => {
+    await callPluginFetch(login, fetchMock, { model: "step-5", messages: firstTurn })
+    const res = await callPluginFetch(login, fetchMock, { model: "step-5", messages: nextTurn })
+    assert.equal(res.status, 200)
+    assert.deepEqual(state.streamBodies.map((item) => item.conversation_id), ["c1", "c1", "c1"])
+    assert.equal(state.streamBodies[2].chat.content, "q2")
+  })
+})
+
+test("a rate limit thrown by the transport also stops without replaying a cached turn", async () => {
+  const { login, state, fetchMock } = statefulFixture({
+    onStream: (_, st) => {
+      if (st.streamBodies.length > 1) throw Object.assign(new Error("too busy"), { httpStatus: 429 })
+    },
+  })
+  await withHooks({ fetch: fetchMock, retryDelayMs: 0 }, async () => {
+    await callPluginFetch(login, fetchMock, { model: "step-5", messages: firstTurn })
+    const res = await callPluginFetch(login, fetchMock, { model: "step-5", messages: nextTurn })
+    assert.equal(res.status, 429)
+    assert.equal(state.streamBodies.length, 10)
+    assert.equal(state.createCount, 1)
+    assert.equal(state.deleteCount, 0)
+  })
+})
+
 test("a changed tool definition does not inherit a previous project session", async () => {
   const { login, state, fetchMock } = statefulFixture()
   await withHooks({ fetch: fetchMock }, async () => {
@@ -1057,9 +1110,9 @@ test("malformed arguments cannot turn into an empty or synthetic local tool invo
   assert.deepEqual(calls, [])
 })
 
-test("a specifically selected tool is the only permitted local call", async () => {
+test("a specifically selected tool is the only permitted local call, even after a preamble", async () => {
   const { login, fetchMock } = statefulFixture({
-    onStream: () => new Response(streamSse(['{"name":"Write","arguments":{}}'])),
+    onStream: () => new Response(streamSse(["我先检查一下。", '{"name":"Write","arguments":{}}'])),
   })
   await withHooks({ fetch: fetchMock }, async () => {
     const res = await callPluginFetch(login, fetchMock, {

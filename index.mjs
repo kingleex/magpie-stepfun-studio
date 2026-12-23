@@ -189,13 +189,17 @@ function passportHeaders(siteId, login) {
   return headers
 }
 
+const CONCURRENCY_LIMIT = /\bconcurrency reached,\s*current:\s*\d+,\s*limit:\s*\d+/i
+
 async function readJson(response) {
   const text = await response.text()
   if (!text.trim()) return undefined
   try {
     return JSON.parse(text)
   } catch {
-    return undefined
+    // 网关可能把限流错误写成纯文本。只取可识别的限流信息，不透传整页错误正文。
+    const limit = !response.ok && text.match(CONCURRENCY_LIMIT)
+    return limit ? { message: limit[0], biz_code: "STUDIO_RATE_LIMITED" } : undefined
   }
 }
 
@@ -675,7 +679,7 @@ function isStudioRateLimited(error) {
     error?.httpStatus === 429 ||
     error?.bizCode === "STUDIO_RATE_LIMITED" ||
     error?.bizCode === "RATE_LIMIT_EXCEEDED" ||
-    /\bconcurrency reached,\s*current:\s*\d+,\s*limit:\s*\d+/i.test(error?.message ?? "")
+    CONCURRENCY_LIMIT.test(error?.message ?? "")
   )
 }
 
@@ -773,14 +777,18 @@ function toolCallBlock(name, args) {
   return JSON.stringify({ name, arguments: value })
 }
 
+function renderToolCall(call) {
+  const name = call?.function?.name ?? call?.name ?? "tool"
+  const args = call?.function?.arguments ?? call?.arguments ?? {}
+  return toolCallBlock(name, args)
+}
+
 function renderAssistant(message) {
   const blocks = []
   const text = textOfContent(message.content)
   if (text) blocks.push(text)
   for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
-    const name = call?.function?.name ?? call?.name ?? "tool"
-    const args = call?.function?.arguments ?? call?.arguments ?? {}
-    blocks.push(toolCallBlock(name, args))
+    blocks.push(renderToolCall(call))
   }
   return blocks.join("\n")
 }
@@ -969,6 +977,10 @@ function markerPrefixLength(text, name) {
   return name.startsWith(letters) ? tail.length : 0
 }
 
+function isToolArgumentsObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
 function callFromObject(obj, localTools) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
   const fn = obj.function && typeof obj.function === "object" ? obj.function : obj
@@ -984,7 +996,7 @@ function callFromObject(obj, localTools) {
   }
   let args = fn.arguments ?? fn.parameters ?? obj.arguments ?? obj.args ?? obj.input ?? obj.parameters ?? {}
   if (typeof args === "string") args = tryParseJsonLoose(args)
-  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined
+  if (!isToolArgumentsObject(args)) return undefined
   return { name, arguments: JSON.stringify(args) }
 }
 
@@ -999,13 +1011,14 @@ function parseToolCallBlock(raw, localTools, options = {}) {
 const XML_TOOL_START_RE = /<tool_call_([0-9a-z]+)>/i
 const XML_TOOL_STRAY_END_RE = /<\/(?:parameter|function|tool_call_[0-9a-z]+)>/i
 
-function strayTagPrefixLength(text) {
-  const idx = text.lastIndexOf("</")
+function xmlTagPrefixLength(text) {
+  const idx = text.lastIndexOf("<")
   if (idx === -1) return 0
   const tail = text.slice(idx)
-  if (tail.length > 32) return 0
+  if (tail.length > 128) return 0
   const lower = tail.toLowerCase()
-  if ("</parameter>".startsWith(lower) || "</function>".startsWith(lower) || lower.startsWith("</tool_call_")) {
+  if (["</parameter>", "</function>", "<tool_call_", "</tool_call_"].some((tag) => tag.startsWith(lower)) ||
+      /^<\/?tool_call_[a-z0-9]*$/.test(lower)) {
     return tail.length
   }
   return 0
@@ -1046,7 +1059,7 @@ function parseXmlToolCall(raw) {
     if (!value) continue
     const parsedJson = tryParseJsonLoose(value)
     if (key === "arguments" || key === "args") {
-      if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) return undefined
+      if (!isToolArgumentsObject(parsedJson)) return undefined
       args = { ...args, ...parsedJson }
       foundArgs = true
       continue
@@ -1082,6 +1095,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
   let mode = "text"
   let pending = ""
   let markerBuf = ""
+  let splitEndMarker = false
   let xmlId = ""
   let xmlBuf = ""
   let jsonBuf = ""
@@ -1144,7 +1158,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
           let hold = Math.max(
             markerPrefixLength(pending, "TOOL_CALL"),
             markerPrefixLength(pending, "END_TOOL_CALL"),
-            strayTagPrefixLength(pending),
+            xmlTagPrefixLength(pending),
           )
           const backticks = /`{1,2}$/.exec(pending)
           if (backticks) hold = Math.max(hold, backticks[0].length)
@@ -1193,6 +1207,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         }
         const afterOpen = lineEnd === -1 ? rest : rest.slice(lineEnd + 1)
         const afterTrim = afterOpen.replace(/^\s+/, "")
+        if (!afterTrim && /^(?:json)?\s*$/i.test(firstLine)) return
         if (!afterTrim.startsWith("{") && !TOOL_CALL_START_RE.test(afterTrim)) {
           // ordinary code block: emit the fence opener and carry on
           emitContent(pending.slice(0, 3))
@@ -1236,6 +1251,8 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         }
         markerBuf += pending.slice(0, endMatch.index)
         pending = pending.slice(endMatch.index + endMatch[0].length)
+        // 旧格式允许两个或三个 >。第三个可能恰好落在下一个片段里。
+        splitEndMarker = !pending && !endMatch[0].endsWith(">>>")
         const raw = markerBuf
         markerBuf = ""
         mode = "text"
@@ -1308,6 +1325,8 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
   return {
     push(text) {
       if (closed || typeof text !== "string" || !text) return
+      if (splitEndMarker && text.startsWith(">")) text = text.slice(1)
+      splitEndMarker = false
       pending += text
       drain()
     },
@@ -1338,7 +1357,7 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
         const hold = Math.max(
           markerPrefixLength(rest, "TOOL_CALL"),
           markerPrefixLength(rest, "END_TOOL_CALL"),
-          strayTagPrefixLength(rest),
+          xmlTagPrefixLength(rest),
         )
         if (hold > 0) rest = rest.slice(0, rest.length - hold)
         emitContent(rest)
@@ -1811,6 +1830,7 @@ function studioChatFromRequest(body, options = {}) {
     content,
     hasTools,
     toolNames: tools.map((tool) => tool.name),
+    toolRequired: Boolean(selected || toolChoice === "required" || toolChoice === "any"),
     chat,
   }
 }
@@ -1942,7 +1962,7 @@ function nativeToolCalls(blocks) {
     try {
       args = JSON.parse(call.args)
     } catch {}
-    if (!args || typeof args !== "object" || Array.isArray(args)) {
+    if (!isToolArgumentsObject(args)) {
       throw replyError("studio_invalid_tool_call", "StepFun Studio 原生工具参数不完整，已停止本轮调用。")
     }
     return { name: call.name, arguments: call.args.trim() }
@@ -2019,8 +2039,8 @@ async function readStudioReply({ upstream, signal, payload, onDelta, onStart, pr
     parser?.finish({ complete: success })
   }
   if (partial) calls.length = 0
-  if (!calls.length && !message.content.trim()) {
-    if (parser?.malformedCount() || native.size) {
+  if (!calls.length && (!message.content.trim() || (success && payload.toolRequired))) {
+    if (parser?.malformedCount() || native.size || payload.toolRequired) {
       throw replyError("studio_invalid_tool_call", "StepFun Studio 没有返回完整有效的本地工具调用，请检查工具定义或增加输出上限。")
     }
     throw replyError("studio_empty_reply", "StepFun Studio 未返回正文或工具调用，请提高输出上限或降低推理强度。")
@@ -2211,33 +2231,30 @@ function digest(text) {
 function stateMessageHash(message) {
   if (message.role === "assistant") {
     const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
-    const blocks = calls.map((call) => {
-      const fn = call.function ?? call
-      return toolCallBlock(fn.name, fn.arguments)
-    })
+    const blocks = calls.map(renderToolCall)
     return digest(JSON.stringify(["assistant", textOfContent(message.content).trim(), blocks]))
   }
   return digest(JSON.stringify([message.role, message.name, message.tool_call_id, message.content]))
 }
 
-function findStatefulMatch(auth, modelId, contextHash, rest, hashes) {
+function findStatefulMatch(auth, modelId, contextHash, nonSystemMessages, hashes) {
   for (const entry of sweepStatefulConversations(auth)) {
     if (entry.busy || entry.modelId !== modelId || entry.contextHash !== contextHash) continue
     if (entry.hashes.length >= hashes.length) continue
     if (!entry.hashes.every((hash, index) => hash === hashes[index])) continue
     // 缓存已包含上次真实的 assistant 回复。只接受一条新问题或同一轮的多个工具结果。
-    const others = rest.slice(entry.hashes.length)
-    if (others.length === 1 && others[0].role === "user") return { entry, others }
-    if (others.every((message) => message.role === "tool")) return { entry, others }
+    const newMessages = nonSystemMessages.slice(entry.hashes.length)
+    if (newMessages.length === 1 && newMessages[0].role === "user") return { entry, newMessages }
+    if (newMessages.every((message) => message.role === "tool")) return { entry, newMessages }
   }
 }
 
-function buildStatefulPayload(body, others, rest, options = {}) {
+function buildStatefulPayload(body, newMessages, nonSystemMessages, options = {}) {
   const omitSystemPrompt = Boolean(options.omitSystemPrompt)
   const { systemMessages } = splitPromptMessages(body?.messages)
-  const toolNames = collectToolNames(rest)
+  const toolNames = collectToolNames(nonSystemMessages)
   const previous = omitSystemPrompt ? [] : systemMessages
-  return studioChatFromRequest({ ...body, messages: [...previous, ...others] }, { toolNames, omitSystemPrompt })
+  return studioChatFromRequest({ ...body, messages: [...previous, ...newMessages] }, { toolNames, omitSystemPrompt })
 }
 
 function studioPromptText(payload) {
@@ -2292,17 +2309,17 @@ async function chatCompletionsInner(auth, body, signal, control) {
   const modelId = String(body?.model ?? "").trim()
   if (!modelId) return openAiErrorResponse(400, "缺少 model", "invalid_model")
 
-  const { systemMessages, rest } = splitPromptMessages(body?.messages)
+  const { systemMessages, rest: nonSystemMessages } = splitPromptMessages(body?.messages)
   const contextHash = digest(JSON.stringify([body.user, systemMessages, body.tools, body.tool_choice]))
-  const restHashes = rest.map(stateMessageHash)
-  const match = findStatefulMatch(auth, modelId, contextHash, rest, restHashes)
+  const restHashes = nonSystemMessages.map(stateMessageHash)
+  const match = findStatefulMatch(auth, modelId, contextHash, nonSystemMessages, restHashes)
   let activeEntry
   let reuseAttempt = false
   let payload
   let censoredPromptApplied = false
   if (match) {
     const omitSystemPrompt = Boolean(match.entry.omitSystemPrompt)
-    const continuation = buildStatefulPayload(body, match.others, rest, { omitSystemPrompt })
+    const continuation = buildStatefulPayload(body, match.newMessages, nonSystemMessages, { omitSystemPrompt })
     if (continuation.content.trim()) {
       activeEntry = match.entry
       activeEntry.busy = true
@@ -2333,10 +2350,31 @@ async function chatCompletionsInner(auth, body, signal, control) {
   let censorFallbackUsed = false
   let safetyFallbackUsed = false
   let reuseFallbackUsed = false
+
+  // 返回空值表示退避完成，可以继续。限流时保留尚未生成新回复的已有会话。
+  const handleRateLimit = async (error, attempt) => {
+    if (!activeEntry && cid) {
+      await cleanupConversation(auth, cid, undefined, false)
+      cid = undefined
+    }
+    if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
+      try {
+        await pause(retryDelayMs(attempt), signal)
+        if (!signal?.aborted) return
+      } catch {
+        // 已取消，先归还原会话再返回。
+      }
+    }
+    if (activeEntry) activeEntry.busy = false
+    if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
+    return openAiErrorResponse(429, error.message, error.bizCode || "STUDIO_RATE_LIMITED")
+  }
+
   for (let attempt = 0; ; attempt += 1) {
     if (reuseAttempt) {
       cid = String(activeEntry.cid)
     } else {
+      cid = undefined
       try {
         const created = await callStudio(auth, "CreateConversation", { type: 1 }, signal)
         cid = created?.conversation?.conversation_id ?? created?.conversation?.conversationId
@@ -2347,12 +2385,9 @@ async function chatCompletionsInner(auth, body, signal, control) {
         if (error?.signIn === "expired" || error?.httpStatus === 401) {
           return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
         }
-        if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES) {
-          try {
-            await pause(retryDelayMs(attempt), signal)
-          } catch {
-            return openAiErrorResponse(499, "请求已取消", "aborted")
-          }
+        if (studioErrorStatus(error) === 429) {
+          const failure = await handleRateLimit(error, attempt)
+          if (failure) return failure
           continue
         }
         return openAiErrorResponse(studioErrorStatus(error), error?.message ?? "StepFun Studio 建会话失败", error?.bizCode)
@@ -2366,25 +2401,15 @@ async function chatCompletionsInner(auth, body, signal, control) {
         signal ? AbortSignal.any([signal, AbortSignal.timeout(STREAM_TIMEOUT_MS)]) : AbortSignal.timeout(STREAM_TIMEOUT_MS),
       )
     } catch (error) {
+      if (studioErrorStatus(error) === 429) {
+        const failure = await handleRateLimit(error, attempt)
+        if (failure) return failure
+        continue
+      }
       if (reuseAttempt) {
         if (error?.signIn === "expired" || error?.httpStatus === 401) {
-          const old = activeEntry
-          activeEntry = undefined
-          reuseAttempt = false
-          if (old) removeStatefulEntry(auth, old, false)
+          removeStatefulEntry(auth, activeEntry, false)
           return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
-        }
-        if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
-          try {
-            await pause(retryDelayMs(attempt), signal)
-          } catch {
-            const old = activeEntry
-            activeEntry = undefined
-            reuseAttempt = false
-            if (old) removeStatefulEntry(auth, old, false)
-            return openAiErrorResponse(499, "请求已取消", "aborted")
-          }
-          continue
         }
         if (!signal?.aborted && !reuseFallbackUsed) {
           reuseFallbackUsed = true
@@ -2410,14 +2435,6 @@ async function chatCompletionsInner(auth, body, signal, control) {
       if (error?.signIn === "expired") {
         return openAiErrorResponse(401, "StepFun Studio 登录已过期，请重新登录 stepfun-studio", "invalid_api_key")
       }
-      if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES) {
-        try {
-          await pause(retryDelayMs(attempt), signal)
-        } catch {
-          return openAiErrorResponse(499, "请求已取消", "aborted")
-        }
-        continue
-      }
       return openAiErrorResponse(502, error?.message ?? "StepFun Studio 请求失败", error?.bizCode)
     }
 
@@ -2428,19 +2445,9 @@ async function chatCompletionsInner(auth, body, signal, control) {
       const error = { httpStatus: upstream.status, bizCode: code, message }
       const status = studioErrorStatus(error)
       if (status === 429) {
-        // 限流发生在生成之前。保留已匹配的会话，避免重试用尽后又重放全部历史。
-        if (!reuseAttempt) await cleanupConversation(auth, cid, undefined, false)
-        if (isStudioRateLimited(error) && attempt < MAX_RATE_LIMIT_RETRIES && !signal?.aborted) {
-          try {
-            await pause(retryDelayMs(attempt), signal)
-            continue
-          } catch {
-            // 取消等待时也要归还复用中的会话。
-          }
-        }
-        if (activeEntry) activeEntry.busy = false
-        if (signal?.aborted) return openAiErrorResponse(499, "请求已取消", "aborted")
-        return openAiErrorResponse(429, message, code || "STUDIO_RATE_LIMITED")
+        const failure = await handleRateLimit(error, attempt)
+        if (failure) return failure
+        continue
       }
       if (reuseAttempt) {
         if (upstream.status === 401) {
