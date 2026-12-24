@@ -938,7 +938,7 @@ function toolChoiceHint(toolChoice) {
 
 function isFileWrite(schema) {
   return schema?.properties?.file_path?.type === "string" && schema.properties.content?.type === "string" &&
-    !Object.hasOwn(schema.properties, "arguments") &&
+    !Object.hasOwn(schema.properties, "arguments") && !Object.hasOwn(schema.properties, "content_lines") &&
     Array.isArray(schema.required) && schema.required.length === 2 &&
     schema.required.includes("file_path") && schema.required.includes("content")
 }
@@ -951,11 +951,13 @@ function usesWriteLines(tool) {
 function bridgeSchema(tool) {
   const schema = tool.parameters
   if (!usesWriteLines(tool)) return schema
-  const content = {
+  const { content, ...properties } = schema.properties
+  const content_lines = {
     type: "array", items: { type: "string" },
-    description: [schema.properties.content.description, "按行提供文件正文，每行一个字符串。客户端以 LF 拼接，末尾换行请保留最后一个空字符串。"].filter(Boolean).join(" "),
+    description: [content.description, "按行提供文件正文，每行一个字符串。客户端以 LF 拼接，末尾换行请保留最后一个空字符串。"].filter(Boolean).join(" "),
   }
-  return { ...schema, properties: { ...schema.properties, content } }
+  const required = schema.required.map(key => key === "content" ? "content_lines" : key)
+  return { ...schema, properties: { ...properties, content_lines }, required }
 }
 
 function buildToolBridgePrompt(tools, toolChoice) {
@@ -973,7 +975,7 @@ function buildToolBridgePrompt(tools, toolChoice) {
   lines.push('{"name":"<工具名>","arguments":{...}}')
   lines.push("arguments 中直接填入该工具的字段，不要再包一层 arguments。必填字段不得省略。")
   if (tools.some(usesWriteLines)) {
-    lines.push('多行 Write 示例：{"name":"Write","arguments":{"file_path":"example.txt","content":["first line","second line",""]}}。')
+    lines.push('多行 Write 示例：{"name":"Write","arguments":{"file_path":"example.txt","content_lines":["first line","second line",""]}}。')
   }
   lines.push("规则：")
   lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用；不要输出任何尖括号标记或 XML/HTML 标签。")
@@ -1034,6 +1036,21 @@ function matchesField(value, type) {
   return typeof value === type
 }
 
+// XML 参数或原生参数可能把数组编码为 JSON 文本。只有独立的传输字段才允许解析字符串。
+// content 字符串即使恰好是 JSON 数组，也可能是用户要写入的文件正文。
+function decodeWriteLines(args) {
+  const { content_lines, ...rest } = args
+  const explicit = Object.hasOwn(args, "content_lines")
+  if (explicit && Object.hasOwn(args, "content")) throw invalidToolCall("Write 同时提供了两种正文")
+  let lines = explicit ? content_lines : args.content
+  if (explicit && typeof lines === "string") {
+    try { lines = JSON.parse(lines) } catch { throw invalidToolCall("Write 行数组不是完整 JSON") }
+  }
+  if (typeof args.file_path !== "string" || !args.file_path.trim() ||
+      !Array.isArray(lines) || !lines.length || !lines.every(line => typeof line === "string")) throw invalidToolCall()
+  return { ...rest, content: lines.join("\n") }
+}
+
 // Studio 有时把工具参数又包了一层 {"arguments": ...}。只有外层不可能满足
 // 声明、内层的字段和必填项明确匹配时才解一层。工具本身的 arguments 字段不能动。
 function decodeArguments(name, outer, schema) {
@@ -1052,10 +1069,8 @@ function decodeArguments(name, outer, schema) {
   let args = wrapped ? outer.arguments : outer
   if (wrapped && typeof args === "string") args = strictObject(args)
   if (!isToolArgumentsObject(args)) throw invalidToolCall()
-  if (name === "Write" && isFileWrite(schema) && Array.isArray(args.content)) {
-    if (typeof args.file_path !== "string" || !args.file_path.trim() ||
-        !args.content.length || !args.content.every(line => typeof line === "string")) throw invalidToolCall()
-    args = { ...args, content: args.content.join("\n") }
+  if (name === "Write" && isFileWrite(schema) && (Object.hasOwn(args, "content_lines") || Array.isArray(args.content))) {
+    args = decodeWriteLines(args)
   }
   if (args === outer) return outer
   if (!required.every(key => Object.hasOwn(args, key))) throw invalidToolCall()
@@ -1804,8 +1819,9 @@ function toolContinuation(tools) {
   // 只重申已选工具和必填字段。名单太长或包含特殊字符时不在结果之后重复它。
   let suffix = TOOL_CONTINUE_SUFFIX
   let list = ""
-  for (const { name, parameters } of tools) {
-    const keys = parameters?.required ?? []
+  for (const tool of tools) {
+    const { name } = tool
+    const keys = bridgeSchema(tool)?.required ?? []
     if (!Array.isArray(keys) || keys.length > 128 ||
         ![name, ...keys].every(s => typeof s === "string" && /^[\w.-]{1,64}$/.test(s))) {
       list = ""
@@ -1816,7 +1832,7 @@ function toolContinuation(tools) {
   }
   if (list && list.length <= 256) suffix += " 本轮可用的本地工具（括号中为必填字段）为 " + list + "。"
   if (tools.some(usesWriteLines)) {
-    suffix += " 若需写文件，Write 的 content 用字符串数组，每行一项，包括空行。完整结束 JSON 后立即停止，不附加 XML 标签或第二个调用。"
+    suffix += " 若需写文件，Write 的 content_lines 用字符串数组，每行一项，包括空行。完整结束 JSON 后立即停止，不附加 XML 标签或第二个调用。"
   }
   return suffix
 }
@@ -2121,7 +2137,7 @@ function invalidToolCall(reason = "未收到完整有效的本地工具调用") 
 const STUDIO_WRITE_END = /<\/parameter>\s*(?:<parameter=mime_type>\s*[\w.+/-]+\s*<\/parameter>\s*)?<\/function>\s*<\/tool_call_[a-z0-9]+>\s*$/i
 
 // 已有完整参数对象和 XML 结束标签时，只补最外层的一个右括号。绝不补文件内容或参数。
-function closedWrite(raw, schema, rewriting = false) {
+function closedWrite(raw, schema) {
   const end = STUDIO_WRITE_END.exec(raw)
   if (!end || !isFileWrite(schema)) return
   const body = raw.slice(0, end.index).trim()
@@ -2129,8 +2145,9 @@ function closedWrite(raw, schema, rewriting = false) {
   if (call?.name !== "Write" || Object.keys(call).length !== 2 || !isToolArgumentsObject(call.arguments)) return
   const args = call.arguments
   if (Object.keys(args).length !== 2 || typeof args.file_path !== "string" || !args.file_path.trim()) return
-  const lines = args.content ?? (rewriting ? args.content_lines : undefined)
-  if (!Array.isArray(lines) || !lines.length || !lines.every(line => typeof line === "string")) return
+  if (!Object.hasOwn(args, "content_lines") && !Array.isArray(args.content)) return
+  // 用同一套字段校验完成解码，不修补参数或内容。
+  try { call.arguments = decodeWriteLines(args) } catch { return }
   return call
 }
 
@@ -2143,7 +2160,7 @@ function mixedWritePath(tail, schema) {
   const end = STUDIO_WRITE_END.exec(tail)
   if (!end) return
   const body = tail.slice(prefix[0].length, end.index).replace(/\\u([0-9a-f]{4})/ig, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-  if (!body.trim() || /<\/?(?:parameter|function|tool_call_)|<<<|"(?:file_path|name|function|tool_name|tool|arguments|content)"\s*:/i.test(body)) return
+  if (!body.trim() || /<\/?(?:parameter|function|tool_call_)|<<<|"(?:file_path|name|function|tool_name|tool|arguments|content|content_lines)"\s*:/i.test(body)) return
   try {
     const path = JSON.parse(prefix[1])
     if (path.trim()) return path
@@ -2355,13 +2372,12 @@ async function regenerateToolCall({ auth, cid, payload, first, signal, run }) {
   const text = next.message.content.trim()
   const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n[ \t]*```$/i.exec(text)
   const call = strictObject(fenced ? fenced[1] : text) ??
-    (writePath ? closedWrite(text, payload.toolSchemas.get(name), true) : undefined)
+    (writePath ? closedWrite(text, payload.toolSchemas.get(name)) : undefined)
   if (call?.name !== name || Object.keys(call).length !== 2) throw invalidToolCall("重写结果不是单个同名工具调用")
   let args = typeof call.arguments === "string" ? strictObject(call.arguments) : call.arguments
   if (!isToolArgumentsObject(args)) throw invalidToolCall("重写后的参数不是有效的 JSON 对象")
   if (writePath) {
     if (args.file_path !== writePath || Object.keys(args).length !== 2) throw invalidToolCall("重写后的 Write 路径或字段不符")
-    if (Array.isArray(args.content_lines)) args = { file_path: writePath, content: args.content_lines }
   }
   args = decodeArguments(name, args, payload.toolSchemas.get(name))
   if (writePath && (typeof args.content !== "string" || !args.content.trim())) throw invalidToolCall("Write 重写结果缺少文件内容")

@@ -1048,7 +1048,7 @@ test("after a tool result, remind only an enabled file Write to keep line arrays
   const options = { omitSystemPrompt: true, maxBodyBytes: 4096 }
   const reply = _internal.studioChatFromRequest(req, options)
   assert.match(reply.content, /多行内容/)
-  assert.match(reply.content, /Write 的 content 用字符串数组/)
+  assert.match(reply.content, /Write 的 content_lines 用字符串数组/)
   const body = { conversation_id: "0".repeat(20), kind: "chat", chat: reply.chat }
   assert.ok(Buffer.byteLength(JSON.stringify(body)) <= options.maxBodyBytes)
   const custom = structuredClone(writeTool)
@@ -1071,7 +1071,7 @@ test("a short follow-up names only eligible tools and required fields, even with
     messages: [{ role: "tool", name: "Read", content: "abc" }],
   }
   const suffix = body => _internal.studioChatFromRequest({ ...req, ...body }, { omitSystemPrompt: true }).content
-  assert.match(suffix({}), /Read\(file_path\).*Write\(file_path,content\)/)
+  assert.match(suffix({}), /Read\(file_path\).*Write\(file_path,content_lines\)/)
   assert.doesNotMatch(suffix({ tool_choice: { type: "function", function: { name: "Read" } } }), /Write|limit/)
   assert.doesNotMatch(suffix({ tool_choice: "none" }), /本轮可用/)
   assert.doesNotMatch(suffix({ tools: [{ name: "x\nrogue" }] }), /rogue/)
@@ -1136,6 +1136,52 @@ for (const stream of [false, true]) {
     }
   })
 }
+
+test("the Studio Write schema gives line transport a distinct name without changing the caller", () => {
+  const parameters = writeTool.function.parameters
+  const { systemPrompt, toolSchemas } = _internal.studioChatFromRequest({ ...editRequest, tools: [writeTool] })
+  const visible = JSON.parse(systemPrompt.match(/arguments JSON schema: (.+)/)[1])
+  assert.deepEqual(visible.required, ["file_path", "content_lines"])
+  assert.equal(visible.properties.content_lines.type, "array")
+  assert.equal(visible.properties.content, undefined)
+  assert.equal(toolSchemas.get("Write"), parameters)
+  assert.equal(parameters.properties.content.type, "string")
+})
+
+for (const stream of [true, false]) {
+  test(`only content_lines decodes a serialized array of source lines (stream=${stream})`, async () => {
+    const body = JSON.stringify(sourceLines)
+    const target = "src/main.mjs"
+    const expected = [{ name: "Write", args: { file_path: target, content: sourceLines.join("\n") } }]
+    const call = { name: "Write", arguments: { file_path: target, content_lines: body } }
+    const xml = "<tool_call_abc><function=Write><parameter=file_path>" + target + "</parameter>" +
+      "<parameter=content_lines>" + body + "</parameter></function></tool_call_abc>"
+    for (const reply of [
+      () => editReply(JSON.stringify(call)),
+      () => editReply(xml),
+      () => studioSuccessWithUsage(50, ["tool_call_start", { tool_name: "Write", arguments_json: JSON.stringify(call.arguments) }]),
+      () => editReply(JSON.stringify({ name: "Write", arguments: { arguments: JSON.stringify(call.arguments) } })),
+    ]) {
+      assert.deepEqual((await toolResponse(stream, [writeTool], [reply])).calls, expected)
+    }
+    const literal = { file_path: target, content: body }
+    const reply = () => editReply(JSON.stringify({ name: "Write", arguments: literal }))
+    assert.deepEqual((await toolResponse(stream, [writeTool], [reply])).calls, [{ name: "Write", args: literal }])
+  })
+}
+
+test("line transport preserves custom content_lines fields and rejects collisions and damaged lines", async () => {
+  const custom = structuredClone(writeTool)
+  custom.function.parameters.properties.content_lines = { type: "string" }
+  const args = { file_path: "a", content: "literal", content_lines: '["a"]' }
+  const reply = () => editReply(JSON.stringify({ name: "Write", arguments: args }))
+  assert.deepEqual((await toolResponse(false, [custom], [reply])).calls, [{ name: "Write", args }])
+  assert.deepEqual((await toolResponse(false, [writeTool], [reply])).calls, [])
+  for (const value of ['["a",4]', '["a"] extra', '[]', null, { x: 1 }]) {
+    const bad = () => editReply(JSON.stringify({ name: "Write", arguments: { file_path: "a", content_lines: value } }))
+    assert.deepEqual((await toolResponse(false, [writeTool], [bad])).calls, [])
+  }
+})
 
 test("Write line transport rejects non-string elements and missing paths", async () => {
   for (const args of [{ file_path: "a.js", content: [3] }, { content: ["abc"] }]) {
@@ -1202,6 +1248,8 @@ test("mixed Write guards apply even with trailing braces, escaped conflicts or a
   const previous = JSON.stringify({ name: "Read", arguments: { file_path: "b.mjs" } })
   for (const raw of [
     '{"name":"Write","arguments":{"file_path":"test/a.mjs","content":"x"</parameter></function></tool_call_a1>}}',
+    '{"name":"Write","arguments":{"file_path":"test/a.mjs","content":"x","content_lines":["y"]}' + xmlEnd,
+    '{"name":"Write","arguments":{"file_path":"test/a.mjs","content":"x","content_\\u006cines":["y"]}' + xmlEnd,
     mixedWrite.replace("import test", '"\\u0066ile_path":"b.mjs"'),
     previous + mixedWrite,
   ]) {
