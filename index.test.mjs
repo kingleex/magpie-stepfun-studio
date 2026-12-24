@@ -975,6 +975,200 @@ const lineWrite = { name: "Write", arguments: { file_path: "src/task.mjs", conte
 const xmlEnd = "\n</parameter>\n</function>\n</tool_call_24b82c79>"
 const lineWithTail = JSON.stringify(lineWrite).slice(0, -1) + xmlEnd
 
+const shortWrite = JSON.stringify(rewrittenWrite).slice(0, -1)
+const emptyRead = '{"name":"Read","arguments":{}}'
+const properRead = { name: "Read", arguments: { file_path: "src/真实 路径.mjs" } }
+
+for (const stream of [false, true]) {
+  test("r2 complete Write lines missing one outer brace survive chunking without a second request, stream=" + stream, async () => {
+    for (const input of [shortWrite, fence + "json\n" + shortWrite + "\n" + fence]) {
+      const { calls } = await toolResponse(stream, [writeTool], [
+        () => studioSuccessWithUsage(55, ...Array.from(input, delta => ["text_delta", { delta }])),
+      ])
+      assert.deepEqual(calls, [{ name: "Write", args: {
+        file_path: "test/a.mjs", content: rewrittenWrite.arguments.content_lines.join("\n"),
+      } }])
+    }
+  })
+
+  test("r2 one explicitly empty Read can be corrected once in the same conversation, stream=" + stream, async () => {
+    const { login, state, fetchMock } = statefulFixture({
+      onStream: (_, s) => s.streamBodies.length === 1 ? editReply(emptyRead, 42) : editReply(JSON.stringify(properRead), 33),
+    })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const messages = [{ role: "user", content: '请读取 "src/真实 路径.mjs"。' }]
+      const res = await callPluginFetch(login, fetchMock, { ...editRequest, messages, tools: [fileTool], stream })
+      assert.equal(state.streamBodies.length, 2)
+      const [a, b] = state.streamBodies
+      assert.equal(a.conversation_id, b.conversation_id)
+      assert.equal(b.chat.model.config.max_tokens, 470)
+      assert.match(b.chat.content, /file_path/)
+      assert.match(res.text, /真实 路径/)
+      assert.match(res.text, /"completion_tokens":75/)
+      assert.doesNotMatch(res.text, /"arguments":"\{\}"/)
+    })
+  })
+
+  test("r2 empty Read may never become a different tool, another blank read or a batch, stream=" + stream, async () => {
+    for (const raw of [
+      emptyRead, '{"name":"TaskList","arguments":{}}', JSON.stringify(properRead) + emptyRead,
+      '{"name":"Read","arguments":{"file_path":"   "}}',
+      '{"name":"Read","arguments":{"file_path":"a","unknown":1}}',
+      '{"name":"Read","arguments":{"file_path":"a","file_path":"b"}}',
+    ]) {
+      const result = await toolResponse(stream, [fileTool, noArgTool], [
+        () => editReply(emptyRead), () => editReply(raw),
+      ])
+      assert.deepEqual(result.calls, [])
+      assert.match(result.text, /studio_invalid_tool_call/)
+    }
+  })
+
+  test("r2 never dispatch a missing required path or rerun native calls, stream=" + stream, async () => {
+    for (const input of [
+      () => editReply('{"name":"Read","arguments":{"file_path":" "}}'),
+      () => editReply('{"name":"Read","arguments":{"limit":3}}'),
+      () => editReply('{"name":"Read","arguments":{"file_path":4}}'),
+      () => editReply('{"name":"Read","file_path":"a","arguments":{"file_path":"b"}}'),
+      () => editReply('<tool_call_a><function=Read></function></tool_call_a>'),
+      () => editReply(emptyRead, 385),
+      () => editReply(emptyRead + emptyRead),
+      () => studioSuccessWithUsage(40, ["tool_call_start", { tool_name: "Read", arguments_json: "{}" }]),
+      () => new Response(streamSseEnding([emptyRead], "MESSAGE_STATUS_SUCCESS")),
+    ]) {
+      const r = await toolResponse(stream, [fileTool], [input])
+      assert.deepEqual(r.calls, [])
+      assert.match(r.text, /studio_invalid_tool_call/)
+    }
+  })
+
+  test("r2 missing Read path in a batch never executes, valid siblings are preserved, stream=" + stream, async () => {
+    for (const empty of [emptyRead, '{"arguments":{},"name":"Read"}']) {
+      const r = await toolResponse(stream, [fileTool], [() => editReply(empty + JSON.stringify(properRead))])
+      assert.deepEqual(r.calls, [{ name: "Read", args: properRead.arguments }])
+    }
+  })
+
+  test("r2 keep a uniquely placed top-level Read file_path, stream=" + stream, async () => {
+    const raw = JSON.stringify({ name: "Read", file_path: properRead.arguments.file_path })
+    const { calls } = await toolResponse(stream, [fileTool], [() => editReply(raw)])
+    assert.deepEqual(calls, [{ name: "Read", args: properRead.arguments }])
+  })
+}
+
+test("r2 an empty Read correction cannot introduce a new path or borrow one from a tool result", async () => {
+  for (const [user, path] of [
+    ["read README.md", "unrelated.txt"],
+    ["read ./lib/index.mjs", "index.mjs"],
+    ["read ./index.mjs.bak", "./index.mjs"],
+    ['read "src/真实 路径.mjs"', "路径.mjs"],
+    ["read `src/完整 文件名.js`", "文件名.js"],
+    ["读取“hello world.txt”", "world.txt"],
+    ["read src/a[1].js", "src/a"],
+    ["read src/a.js(bak)", "src/a.js"],
+    ["read src/report,final.csv", "src/report"],
+    ["read README.md", "实际路径"],
+  ]) {
+    const messages = [
+      { role: "user", content: path },
+      { role: "user", content: user },
+      { role: "tool", content: path, name: "Bash" },
+    ]
+    const { login, state, fetchMock } = statefulFixture({ onStream: (_, s) => s.streamBodies.length === 1
+      ? editReply(emptyRead) : editReply(JSON.stringify({ name: "Read", arguments: { file_path: path } })) })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const res = await callPluginFetch(login, fetchMock, { ...editRequest, messages, tools: [fileTool] })
+      assert.equal(state.streamBodies.length, 2)
+      assert.doesNotMatch(state.streamBodies[1].chat.content, /实际路径/)
+      assert.match(res.text, /studio_invalid_tool_call/)
+      assert.doesNotMatch(res.text, /"tool_calls"/)
+    })
+  }
+})
+
+test("r2 verify complete unquoted Read paths including punctuation in a filename", async () => {
+  for (const path of ["src/a[1].js", "src/a.js(bak)", "src/report,final.csv"]) {
+    const { login, fetchMock } = statefulFixture({ onStream: (_, s) => s.streamBodies.length === 1
+      ? editReply(emptyRead) : editReply(JSON.stringify({ name: "Read", arguments: { file_path: path } })) })
+    await withHooks({ fetch: fetchMock }, async () => {
+      const messages = [{ role: "user", content: "read " + path + " please" }]
+      const res = await callPluginFetch(login, fetchMock, { ...editRequest, messages, tools: [fileTool] })
+      assert.equal(res.status, 200)
+      const [call] = JSON.parse(res.text).choices[0].message.tool_calls
+      assert.deepEqual(JSON.parse(call.function.arguments), { file_path: path })
+    })
+  }
+})
+
+test("r2 top-level Read recovery requires one isolated call on a completed stream", async () => {
+  const single = '{"name":"Read","file_path":"file.txt"}'
+  for (const reply of [
+    () => editReply("示例 " + single), () => editReply(single + " 仅供参考"),
+    () => editReply(single + JSON.stringify(properRead)), () => editReply(single + single),
+    () => studioSuccessWithUsage(23, ["text_delta", { delta: single }], ["tool_call_start", { tool_name: "Read", arguments_json: '{"file_path":"a"}' }]),
+    () => new Response(streamSseEnding([single], "MESSAGE_STATUS_PARTIAL")),
+    () => editReply(single, 512),
+  ]) {
+    const { calls } = await toolResponse(true, [fileTool], [reply])
+    assert.deepEqual(calls, [])
+  }
+})
+
+test("r2 missing Write braces are not guessed beyond a single outer brace", async () => {
+  for (const reply of [
+    () => editReply(shortWrite.slice(0, -1)), () => editReply(shortWrite.slice(0, -2)),
+    () => editReply(shortWrite + " text"), () => editReply(shortWrite + shortWrite),
+    () => editReply(shortWrite.replace('"file_path":', '"file_path":"b","file_path":')),
+    () => editReply(shortWrite, 512),
+    () => new Response(streamSseEnding([shortWrite], "MESSAGE_STATUS_PARTIAL")),
+    () => new Response(streamSseEnding([shortWrite], "MESSAGE_STATUS_CENSORED")),
+    () => new Response(streamSseEnding([shortWrite], undefined)),
+  ]) {
+    const r = await toolResponse(true, [writeTool], [reply])
+    assert.deepEqual(r.calls, [])
+  }
+})
+
+test("r2 native serialized Write lines tolerate only isolated JSON fences and one trailing comma", async () => {
+  const lines = ['const text = "a,]"', "const fence = '```'", ""]
+  const raw = JSON.stringify(lines)
+  const withComma = raw.slice(0, -1) + ", \n]"
+  const fenced = fence + "json\n" + raw + "\n" + fence
+  const native = content_lines => () => studioSuccessWithUsage(63, ["tool_call_start", {
+    tool_name: "Write", arguments_json: JSON.stringify({ file_path: "file.js", content_lines }),
+  }])
+  for (const content of [withComma, fenced]) {
+    const { calls } = await toolResponse(true, [writeTool], [native(content)])
+    assert.deepEqual(calls, [{ name: "Write", args: { file_path: "file.js", content: lines.join("\n") } }])
+  }
+  for (const content of [raw.slice(0, -1), raw + raw, '["a" "b"]', '["a",,]', "text " + fenced, fenced + " extra", fenced.slice(0, -1)]) {
+    const { calls } = await toolResponse(true, [writeTool], [native(content)])
+    assert.deepEqual(calls, [])
+  }
+})
+
+test("r2 refusal with real usage cannot reformat an empty Read or complete a Write", async () => {
+  for (const delta of [emptyRead, shortWrite]) {
+    const reply = () => new Response(events(
+      ["text_delta", { delta }],
+      ["final", { usage: { tokens_in: "205", tokens_out: "48" } }],
+      ["done", { final_status: "MESSAGE_STATUS_CENSORED" }],
+    ))
+    const { calls, text } = await toolResponse(false, [fileTool, writeTool], [reply])
+    assert.deepEqual(calls, [])
+    assert.match(text, /content_filter/)
+  }
+})
+
+test("r2 no Read correction on non-success or with another tool selected", async () => {
+  for (const status of ["MESSAGE_STATUS_CANCELLED", "MESSAGE_STATUS_FAILED", "MESSAGE_STATUS_PARTIAL", "MESSAGE_STATUS_CENSORED", undefined]) {
+    const r = await toolResponse(false, [fileTool], [() => new Response(streamSseEnding([emptyRead], status))])
+    assert.deepEqual(r.calls, [])
+  }
+  const r = await toolResponse(false, [writeTool], [() => editReply(emptyRead)])
+  assert.deepEqual(r.calls, [])
+})
+
 for (const stream of [false, true]) {
   test("complete line array with Studio closing tags is delivered once on success, stream=" + stream, async () => {
     const { calls, usage } = await toolResponse(stream, [writeTool], [
