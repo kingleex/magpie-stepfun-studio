@@ -966,6 +966,62 @@ const writeTool = {
     },
   },
 }
+const fileEditTool = {
+  type: "function",
+  function: {
+    name: "Edit",
+    parameters: {
+      type: "object",
+      properties: {
+        file_path: { type: "string" }, old_string: { type: "string" },
+        new_string: { type: "string" }, replace_all: { type: "boolean" },
+      },
+      required: ["file_path", "old_string", "new_string"], additionalProperties: false,
+    },
+  },
+}
+
+test("r3 a file Edit and Write guide small changes both initially and after a failing test", () => {
+  const req = {
+    model: "step-5", tools: [fileTool, fileEditTool, writeTool],
+    messages: [{ role: "user", content: "Implement the parser" }],
+  }
+  const initial = _internal.studioChatFromRequest(req)
+  const next = _internal.studioChatFromRequest({
+    ...req, messages: [{ role: "tool", name: "Bash", content: "not ok 6 - blank" }],
+  }, { omitSystemPrompt: true })
+  for (const text of [initial.systemPrompt, next.chat.content]) {
+    assert.match(text, /Edit.*old_string.*唯一/)
+    assert.match(text, /Write.*首段.*Edit/)
+    assert.match(text, /Write.*覆盖/)
+  }
+  assert.match(next.chat.content, /not ok 6 - blank/)
+  assert.equal(next.chat.system_prompt, undefined)
+})
+
+for (const stream of [false, true]) {
+  test("r3 a missing Edit field must not be treated as a deletion, stream=" + stream, async () => {
+    const tools = [fileEditTool, writeTool]
+    const base = { file_path: "src/a.js", old_string: "const old = 1" }
+    for (const args of [base, { ...base, new_string: null }, { file_path: "src/a.js", new_string: "x" },
+      { ...base, file_path: " ", new_string: "x" }, { ...base, new_string: "x", replace_all: "false" }]) {
+      for (const reply of [
+        () => editReply(JSON.stringify({ name: "Edit", arguments: args })),
+        () => studioSuccessWithUsage(54, ["tool_call_start", { tool_name: "Edit", arguments_json: JSON.stringify(args) }]),
+      ]) {
+        const { calls, text } = await toolResponse(stream, tools, [reply])
+        assert.deepEqual(calls, [])
+        assert.match(text, /studio_invalid_tool_call/)
+      }
+    }
+    const deletion = { ...base, new_string: "" }
+    const { calls } = await toolResponse(stream, tools, [
+      () => editReply(JSON.stringify({ name: "Edit", arguments: deletion })),
+    ])
+    assert.deepEqual(calls, [{ name: "Edit", args: deletion }])
+  })
+}
+
 const mixedWrite = '{"name":"Write","arguments":{"file_path":"test/a.mjs","content":"import test from "node:test"\n' +
   'test("first", () => {})\n\n</parameter>\n<parameter=mime_type>\ntext/javascript\n</parameter>\n</function>\n</tool_call_123a>'
 const rewrittenWrite = { name: "Write", arguments: { file_path: "test/a.mjs", content_lines: ['import test from "node:test"', 'test("first", () => {})', ""] } }
@@ -1207,6 +1263,48 @@ test("a pending XML-ended Write cannot be displaced by a later native call", asy
   )])
   assert.deepEqual(calls, [])
   assert.match(text, /studio_invalid_tool_call/)
+})
+
+test("r3 an unfinished Edit cannot be displaced by a native Write", async () => {
+  const head = '{"name":"Edit","arguments":{"file_path":"a","old_string":"foo","new_string":"part'
+  const xml = "<tool_call_123a><function=Edit><parameter=file_path>a</parameter>"
+  for (const cut of [
+    head, fence + "json\n" + head, head.replace("Edit", "functions.Edit"),
+    '{"arguments":{"file_path":"a"},"name":"Edit"', head.replace('"name"', '"tool_name"'),
+    xml + "<parameter=old_string>foo", xml + "<parameter=arguments>{bad}</parameter>",
+  ]) {
+    const { calls, text } = await toolResponse(true, [fileEditTool, writeTool], [() => studioSuccessWithUsage(60,
+      ["text_delta", { delta: cut }],
+      ["tool_call_start", { tool_name: "Write", arguments_json: '{"file_path":"a","content":"other"}' }],
+    )])
+    assert.deepEqual(calls, [])
+    assert.match(text, /studio_invalid_tool_call/)
+  }
+})
+
+test("r3 Edit guidance follows selected file tools and the continuation budget", () => {
+  const custom = structuredClone(fileEditTool)
+  custom.function.parameters.properties.arguments = { type: "object" }
+  const more = structuredClone(fileEditTool)
+  more.function.parameters.required.push("revision")
+  const edits = [fileEditTool, writeTool, fileTool]
+  const before = structuredClone(edits)
+  const build = patch => _internal.studioChatFromRequest({
+    model: "step-5", tools: edits,
+    messages: [{ role: "tool", name: "Read", content: "边界".repeat(9000) }], ...patch,
+  }, { omitSystemPrompt: true, maxBodyBytes: 4096 })
+  for (const patch of [
+    { tools: [custom, writeTool] }, { tools: [more, writeTool] }, { tools: [editTool] },
+    { tool_choice: "none" }, { tool_choice: writeTool }, { tool_choice: fileTool },
+  ]) assert.doesNotMatch(build(patch).content, /小范围修改|完整首段/)
+  const editOnly = build({ tool_choice: fileEditTool })
+  assert.match(editOnly.content, /小范围修改/)
+  assert.doesNotMatch(editOnly.content, /Write|首段/)
+  const result = build({})
+  assert.match(result.content, /边界/)
+  assert.match(result.content, /完整首段/)
+  assert.ok(Buffer.byteLength(JSON.stringify({ conversation_id: "0".repeat(20), kind: "chat", chat: result.chat })) <= 4096)
+  assert.deepEqual(edits, before)
 })
 
 test("a Write repair using the original line-array schema is decoded just once", async () => {

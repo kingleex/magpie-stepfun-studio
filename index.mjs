@@ -952,6 +952,25 @@ function usesWriteLines(tool) {
   return tool.name === "Write" && isFileWrite(tool.parameters)
 }
 
+function isFileEdit(schema) {
+  if (!Array.isArray(schema?.required)) return false
+  const { properties, required } = schema
+  const fields = ["file_path", "old_string", "new_string"]
+  return fields.every(key => properties?.[key]?.type === "string" && required.includes(key)) &&
+    !Object.hasOwn(properties, "arguments") &&
+    required.every(key => fields.includes(key) || (key === "replace_all" && properties.replace_all?.type === "boolean"))
+}
+
+// 每段都是客户端独立执行的真实操作。Write 是覆盖，不能当作追加。
+function fileEditHint(tools) {
+  if (!tools.some(tool => tool.name === "Edit" && isFileEdit(tool.parameters))) return ""
+  let hint = "已有文件（包括只有 TODO 的文件）用 Edit 小范围修改，old_string 必须逐字匹配且唯一。测试失败只改错行，不重写整份文件。"
+  if (tools.some(usesWriteLines)) {
+    hint += "新文件用一次 Write 写完整首段，接着用 Edit 分段添加。Write 会覆盖文件，不能追加。长代码先写短主函数，再逐次添加辅助函数或测试，建议每次不超过 20 行。添加时令 new_string 保留原定位行并加入新段。"
+  }
+  return hint + "每次只发一个完整调用，等工具返回成功后再继续。"
+}
+
 // 仅给模型展示逐行传输的编码。保留原工具声明供派发时核对。
 function bridgeSchema(tool) {
   const schema = tool.parameters
@@ -985,6 +1004,8 @@ function buildToolBridgePrompt(tools, toolChoice) {
   if (tools.some(usesWriteLines)) {
     lines.push('多行 Write 示例：{"name":"Write","arguments":{"file_path":"example.txt","content_lines":["first line","second line",""]}}。')
   }
+  const editHint = fileEditHint(tools)
+  if (editHint) lines.push(editHint)
   lines.push("规则：")
   lines.push("1. 每次回复最多调用一个本地工具。需要多个工具时，先调用第一个，等工具结果返回后再调用下一个。不要并行调用多个工具，不要使用 multi_tool_use、并行工具调用或任何原生函数调用；不要输出任何尖括号标记或 XML/HTML 标签。")
   lines.push("2. arguments 必须是符合该工具 schema 的合法、完整 JSON 对象；JSON 字符串里的反斜杠必须写成两个（Windows 路径推荐直接用正斜杠，如 C:/Users/...），引号要转义；不要截断、省略或写“... bytes truncated ...”之类的占位符。")
@@ -1088,6 +1109,16 @@ function decodeArguments(name, outer, schema) {
       (typeof args.file_path !== "string" || !args.file_path.trim())) {
     throw invalidToolCall("Read 缺少非空的 file_path")
   }
+  // 显式的空 new_string 是删除。缺少这个字段则不能执行。
+  if (name === "Edit" && isFileEdit(schema)) {
+    const invalid = Object.entries(args).some(([key, value]) => {
+      const type = fields[key]?.type
+      return type && !matchesField(value, type)
+    })
+    if (invalid || !required.every(key => Object.hasOwn(args, key)) || !args.file_path.trim()) {
+      throw invalidToolCall("Edit 缺少完整的路径或替换参数，或参数类型不符")
+    }
+  }
   if (name === "Write" && isFileWrite(schema) && (Object.hasOwn(args, "content_lines") || Array.isArray(args.content))) {
     args = decodeWriteLines(args)
   }
@@ -1164,7 +1195,7 @@ function xmlTagPrefixLength(text) {
 // <tool_call_24b82c79><function=name>Skill</parameter><parameter=arguments>{...}
 // </parameter></function></tool_call_24b82c79>）。把它也解析成 tool_calls，
 // 避免原文出现在聊天里。
-function parseXmlToolCall(raw) {
+function xmlToolName(raw) {
   if (typeof raw !== "string" || !raw.trim()) return undefined
   let name = ""
   const fnTag = raw.match(/<function([^>\n]*)>/i)
@@ -1182,6 +1213,11 @@ function parseXmlToolCall(raw) {
     const nameMatch = raw.match(/<parameter[^>\n]*name[^>\n]*>\s*([^\n<]+?)\s*</i)
     if (nameMatch) name = nameMatch[1].trim().split(/\s+/)[0]
   }
+  return name
+}
+
+function parseXmlToolCall(raw) {
+  const name = xmlToolName(raw)
   if (!name) return undefined
   let args = {}
   let foundArgs = false
@@ -1526,10 +1562,13 @@ function createToolCallStreamParser({ onContent, onToolCall, onMalformed, localT
     malformedCount() {
       return malformed
     },
-    hasPendingWrite() {
-      // 如果已有未结束的 Write，不允许后续原生调用令解析器跳过该片段。
+    hasPendingFileCall(fileEdit) {
+      // 后续原生事件会停止文本解析，不能让它跳过还没写完的文件操作。
       const raw = mode === "json" ? jsonBuf : mode === "marker" ? markerBuf : pending
-      return /^\s*(?:```(?:json)?\s*)?\{\s*"name"\s*:\s*"Write"\s*,/.test(raw)
+      const name = mode === "xml" ? xmlToolName(xmlBuf + pending)
+        : /"(?:name|tool_name|tool)"\s*:\s*"\s*((?:functions\.)?(?:Write|Edit))\s*"/i.exec(raw)?.[1]
+      const tool = name?.replace(/^functions\./i, "").toLowerCase()
+      return tool === "write" || (fileEdit && tool === "edit")
     },
   }
 }
@@ -1862,7 +1901,7 @@ function toolContinuation(tools) {
   if (tools.some(usesWriteLines)) {
     suffix += " 若需写文件，Write 的 content_lines 用字符串数组，每行一项，包括空行。先写 file_path，再写 content_lines，用 ]}} 收尾。一次只写一个文件，立即停止并等待真实工具结果，不要模拟后续步骤。"
   }
-  return suffix
+  return suffix + fileEditHint(tools)
 }
 
 function historyHeader(omittedCount) {
@@ -2338,7 +2377,7 @@ async function readStudioReply({ upstream, signal, payload, onDelta, run, prompt
     if (emptyRead && calls.some(call => call.name !== "Read")) {
       throw invalidToolCall("空 Read 与其他工具调用同时出现")
     }
-    if ((exclusive && calls.length) || (intercepted && parser?.hasPendingWrite())) {
+    if ((exclusive && calls.length) || (intercepted && parser?.hasPendingFileCall(isFileEdit(payload.toolSchemas.get("Edit"))))) {
       throw invalidToolCall("存在不能与其他调用同时恢复的工具参数")
     }
   }
