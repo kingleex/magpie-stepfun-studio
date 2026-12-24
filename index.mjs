@@ -938,14 +938,19 @@ function toolChoiceHint(toolChoice) {
 
 function isFileWrite(schema) {
   return schema?.properties?.file_path?.type === "string" && schema.properties.content?.type === "string" &&
+    !Object.hasOwn(schema.properties, "arguments") &&
     Array.isArray(schema.required) && schema.required.length === 2 &&
     schema.required.includes("file_path") && schema.required.includes("content")
+}
+
+function usesWriteLines(tool) {
+  return tool.name === "Write" && isFileWrite(tool.parameters)
 }
 
 // 仅给模型展示逐行传输的编码。保留原工具声明供派发时核对。
 function bridgeSchema(tool) {
   const schema = tool.parameters
-  if (tool.name !== "Write" || !isFileWrite(schema)) return schema
+  if (!usesWriteLines(tool)) return schema
   const content = {
     type: "array", items: { type: "string" },
     description: [schema.properties.content.description, "按行提供文件正文，每行一个字符串。客户端以 LF 拼接，末尾换行请保留最后一个空字符串。"].filter(Boolean).join(" "),
@@ -967,7 +972,7 @@ function buildToolBridgePrompt(tools, toolChoice) {
   lines.push("需要调用本地工具时，只输出一个 JSON 对象，严格按这个格式（只输出 JSON 本身，不要加代码块围栏、尖括号标记、XML/HTML 标签或任何解释文字）：")
   lines.push('{"name":"<工具名>","arguments":{...}}')
   lines.push("arguments 中直接填入该工具的字段，不要再包一层 arguments。必填字段不得省略。")
-  if (tools.some(tool => tool.name === "Write" && isFileWrite(tool.parameters))) {
+  if (tools.some(usesWriteLines)) {
     lines.push('多行 Write 示例：{"name":"Write","arguments":{"file_path":"example.txt","content":["first line","second line",""]}}。')
   }
   lines.push("规则：")
@@ -1034,9 +1039,16 @@ function matchesField(value, type) {
 function decodeArguments(name, outer, schema) {
   const fields = schema?.properties
   const required = schema?.required
-  if (!isToolArgumentsObject(fields) || Object.hasOwn(fields, "arguments") ||
-      !Array.isArray(required) || !required.length) return outer
+  if (!isToolArgumentsObject(fields) || Object.hasOwn(fields, "arguments")) return outer
   const wrapped = Object.hasOwn(outer, "arguments") && Object.keys(outer).length === 1
+  if (!Array.isArray(required) || !required.length) {
+    // TaskList 等显式禁止额外字段且无参数的工具。开放或只有可选项的声明保持原样。
+    if (!wrapped || schema.type !== "object" || schema.additionalProperties !== false ||
+        (required !== undefined && !Array.isArray(required)) || Object.keys(fields).length ||
+        schema.patternProperties) return outer
+    const inner = typeof outer.arguments === "string" ? strictObject(outer.arguments) : outer.arguments
+    return isToolArgumentsObject(inner) && !Object.keys(inner).length ? inner : outer
+  }
   let args = wrapped ? outer.arguments : outer
   if (wrapped && typeof args === "string") args = strictObject(args)
   if (!isToolArgumentsObject(args)) throw invalidToolCall()
@@ -1787,6 +1799,28 @@ const TOOL_CONTINUE_SUFFIX =
   "\n\n继续作为 assistant 处理上面的工具结果：需要下一个工具就只输出一个 JSON 对象（{\"name\":\"...\",\"arguments\":{...}}），否则直接给出最终回复；不要重复工具结果或历史标签。"
 const TOOL_CONTINUE_SUFFIX_PLAIN = "\n\n继续作为 assistant 处理上面的工具结果。"
 
+function toolContinuation(tools) {
+  if (!tools.length) return TOOL_CONTINUE_SUFFIX_PLAIN
+  // 只重申已选工具和必填字段。名单太长或包含特殊字符时不在结果之后重复它。
+  let suffix = TOOL_CONTINUE_SUFFIX
+  let list = ""
+  for (const { name, parameters } of tools) {
+    const keys = parameters?.required ?? []
+    if (!Array.isArray(keys) || keys.length > 128 ||
+        ![name, ...keys].every(s => typeof s === "string" && /^[\w.-]{1,64}$/.test(s))) {
+      list = ""
+      break
+    }
+    list += (list ? ", " : "") + name + "(" + keys.join(",") + ")"
+    if (list.length > 256) break
+  }
+  if (list && list.length <= 256) suffix += " 本轮可用的本地工具（括号中为必填字段）为 " + list + "。"
+  if (tools.some(usesWriteLines)) {
+    suffix += " 若需写文件，Write 的 content 用字符串数组，每行一项，包括空行。完整结束 JSON 后立即停止，不附加 XML 标签或第二个调用。"
+  }
+  return suffix
+}
+
 function historyHeader(omittedCount) {
   if (!omittedCount) return CONVERSATION_HEADER
   return CONVERSATION_HEADER + `[OLDER CONVERSATION OMITTED: ${omittedCount} earlier messages removed to fit StepFun Studio 1 MiB request limit]\n\n`
@@ -1807,12 +1841,12 @@ function fitToolResults(results, budget) {
   return truncateTextToJsonBytes(output.join("\n\n"), budget, "tool results")
 }
 
-function fitStudioContent({ rest, toolNames, latestIsTool, hasTools, maxJsonBytes }) {
+function fitStudioContent({ rest, toolNames, latestIsTool, tools, maxJsonBytes }) {
   let start = rest.length - 1
   if (latestIsTool) {
     while (start > 0 && rest[start - 1].role === "tool") start -= 1
   }
-  const suffix = latestIsTool ? (hasTools ? TOOL_CONTINUE_SUFFIX : TOOL_CONTINUE_SUFFIX_PLAIN) : ""
+  const suffix = latestIsTool ? toolContinuation(tools) : ""
   const available = maxJsonBytes - jsonStringByteLength(suffix)
   let budget = available
   const history = rest.slice(0, start).map((message) => historyLine(message, toolNames))
@@ -1929,7 +1963,7 @@ function studioChatFromRequest(body, options = {}) {
         rest,
         toolNames,
         latestIsTool: rest[rest.length - 1].role === "tool",
-        hasTools,
+        tools,
         maxJsonBytes: Math.max(1, contentBudget),
       })
     : ""
@@ -2147,7 +2181,7 @@ function openAiToolCall(fn) {
 }
 
 // 流式和非流式共享同一套结束判断。文字可以逐段转发，工具调用要等本轮确认完成。
-async function readStudioReply({ upstream, signal, payload, onDelta, run, promptText, cachedPromptTokens }) {
+async function readStudioReply({ upstream, signal, payload, onDelta, run, promptText, cachedPromptTokens, rewriting = false }) {
   const message = { role: "assistant", content: "" }
   const tools = new Set(payload.toolNames)
   const native = new Map()
@@ -2263,7 +2297,9 @@ async function readStudioReply({ upstream, signal, payload, onDelta, run, prompt
     if (malformed?.reason) throw invalidToolCall(malformed.reason)
     if (malformed) throw invalidToolCall("工具调用不完整，结束状态、用量或剩余预算不满足重写条件")
     if (native.size || payload.toolRequired) throw invalidToolCall()
-    throw replyError("studio_empty_reply", "StepFun Studio 未返回正文或工具调用，请提高输出上限或降低推理强度。")
+    const reason = run.sawNative ? "返回了未匹配本地工具的原生事件" :
+      message.reasoning_content?.trim() ? "只返回了思考内容" : "未返回正文或工具调用"
+    throw replyError("studio_empty_reply", "StepFun Studio " + (rewriting ? "格式重写时" : "") + reason + "，未得到可用回复。")
   }
   if (calls.length) {
     message.tool_calls = calls.map(openAiToolCall)
@@ -2311,7 +2347,7 @@ async function regenerateToolCall({ auth, cid, payload, first, signal, run }) {
   if (!upstream.body) throw invalidToolCall()
   // 关掉桥接解析，用普通文本读取整个候选。这里没有第二次重写入口。
   const next = await readStudioReply({
-    upstream, signal, run, payload: { chat, hasTools: false, toolNames: [] },
+    upstream, signal, run, rewriting: true, payload: { chat, hasTools: false, toolNames: [] },
   })
   if (run.sawNative || next.finishReason !== "stop" || !Number.isSafeInteger(next.usage?.completion_tokens) ||
       next.usage.completion_tokens <= 0) throw invalidToolCall()

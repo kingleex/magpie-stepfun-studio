@@ -1040,6 +1040,103 @@ test("Write line transport preserves blank lines and does not change caller sche
   assert.deepEqual(nativeArray.calls, [{ name: "Write", args }])
 })
 
+test("after a tool result, remind only an enabled file Write to keep line arrays within the byte budget", () => {
+  const req = {
+    model: "step-5", tools: [fileTool, writeTool],
+    messages: [{ role: "tool", name: "Read", content: "多行内容".repeat(8000) }],
+  }
+  const options = { omitSystemPrompt: true, maxBodyBytes: 4096 }
+  const reply = _internal.studioChatFromRequest(req, options)
+  assert.match(reply.content, /多行内容/)
+  assert.match(reply.content, /Write 的 content 用字符串数组/)
+  const body = { conversation_id: "0".repeat(20), kind: "chat", chat: reply.chat }
+  assert.ok(Buffer.byteLength(JSON.stringify(body)) <= options.maxBodyBytes)
+  const custom = structuredClone(writeTool)
+  custom.function.parameters.properties.arguments = { type: "string" }
+  for (const patch of [
+    { tools: [custom] },
+    { tools: [fileTool] },
+    { tool_choice: "none" },
+    { tool_choice: { type: "function", function: { name: "Read" } } },
+    { messages: [{ role: "user", content: "hello" }] },
+  ]) {
+    const other = _internal.studioChatFromRequest({ ...req, ...patch }, options)
+    assert.doesNotMatch(other.content, /Write 的 content/)
+  }
+})
+
+test("a short follow-up names only eligible tools and required fields, even without the system prompt", () => {
+  const req = {
+    model: "step-5", tools: [fileTool, writeTool],
+    messages: [{ role: "tool", name: "Read", content: "abc" }],
+  }
+  const suffix = body => _internal.studioChatFromRequest({ ...req, ...body }, { omitSystemPrompt: true }).content
+  assert.match(suffix({}), /Read\(file_path\).*Write\(file_path,content\)/)
+  assert.doesNotMatch(suffix({ tool_choice: { type: "function", function: { name: "Read" } } }), /Write|limit/)
+  assert.doesNotMatch(suffix({ tool_choice: "none" }), /本轮可用/)
+  assert.doesNotMatch(suffix({ tools: [{ name: "x\nrogue" }] }), /rogue/)
+  assert.doesNotMatch(suffix({ tools: Array(100).fill(fileTool) }), /本轮可用/)
+})
+
+const noArgTool = { name: "TaskList", input_schema: { type: "object", properties: {}, additionalProperties: false } }
+
+for (const stream of [false, true]) {
+  test(`unwrap only a strict empty argument object for a closed zero-field tool (stream=${stream})`, async () => {
+    for (const value of ["{}", {}]) {
+      const args = { arguments: value }
+      const native = () => studioSuccessWithUsage(30, ["tool_call_start", { tool_name: "TaskList", arguments_json: JSON.stringify(args) }])
+      const bridged = () => editReply(JSON.stringify({ name: "TaskList", arguments: args }))
+      for (const reply of [native, bridged]) {
+        const { calls } = await toolResponse(stream, [noArgTool], [reply])
+        assert.deepEqual(calls, [{ name: "TaskList", args: {} }])
+      }
+    }
+  })
+}
+
+test("never discard parameters for open, optional, invalid or nonempty no-argument calls", async () => {
+  const empty = noArgTool.input_schema
+  for (const [schema, value] of [
+    [empty, "[]"], [empty, "{} tail"], [empty, { x: 1 }], [empty, null],
+    [{ ...empty, additionalProperties: true }, "{}"],
+    [{ ...empty, properties: { arguments: { type: "string" } } }, "{}"],
+    [{ ...empty, properties: { filter: { type: "string" } } }, "{}"],
+    [{ ...empty, required: ["file_path"] }, "{}"],
+  ]) {
+    const args = { arguments: value }
+    const tool = { name: "TaskList", input_schema: schema }
+    const { calls } = await toolResponse(false, [tool], [() => editReply(JSON.stringify({ name: tool.name, arguments: args }))])
+    assert.ok(!calls.length || Object.hasOwn(calls[0].args, "arguments"))
+  }
+})
+
+test("a Write with its own arguments property keeps its original schema", () => {
+  const custom = structuredClone(writeTool)
+  custom.function.parameters.properties.arguments = { type: "string" }
+  const { systemPrompt } = _internal.studioChatFromRequest({ ...editRequest, tools: [custom] })
+  assert.doesNotMatch(systemPrompt, /多行 Write 示例/)
+  assert.match(systemPrompt, /"content":\{"type":"string"\}/)
+})
+
+for (const stream of [false, true]) {
+  test(`empty tool replies identify the phase without exposing the underlying content or retrying (stream=${stream})`, async () => {
+    const reasoning = () => studioSuccessWithUsage(25, ["reasoning_delta", { delta: "only-thinking" }])
+    const unavailable = () => studioSuccessWithUsage(25, ["tool_call_start", { tool_name: "unknown_tool" }])
+    for (const [replies, phase] of [
+      [[reasoning], /只返回了思考内容/],
+      [[unavailable], /未匹配本地工具/],
+      [[() => editReply(mixedWrite), reasoning], /格式重写时只返回了思考内容/],
+    ]) {
+      const { text, calls } = await toolResponse(stream, [writeTool], replies)
+      const error = stream ? text.split("\n").find(line => line.startsWith('data: {"error"')) : text
+      assert.match(error, /studio_empty_reply/)
+      assert.match(error, phase)
+      assert.doesNotMatch(error, /only-thinking|unknown_tool|test\/a\.mjs/)
+      assert.deepEqual(calls, [])
+    }
+  })
+}
+
 test("Write line transport rejects non-string elements and missing paths", async () => {
   for (const args of [{ file_path: "a.js", content: [3] }, { content: ["abc"] }]) {
     const { calls } = await toolResponse(true, [writeTool], [() => editReply(JSON.stringify({ name: "Write", arguments: args }))])
