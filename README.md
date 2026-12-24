@@ -19,7 +19,21 @@ Studio 的「专属创作额度」（订阅套餐附带的 40%）只走 Studio �
 
 ## 安装与登录
 
-从社区列表安装：
+### 本地开发版 0.5.8
+
+以社区 [0.5.7 正式版](https://github.com/magpie-community/plugins/commit/d212f0d804a2f5b6190ad3bcca9cfec96c39b40e) 为基础。要使用本地开发版，请在解压目录的上一级运行以下命令，并保留插件目录。
+
+```sh
+magpie plugin add ./magpie-stepfun-studio
+magpie plugin use ./magpie-stepfun-studio stepfun-studio
+magpie plugin list
+```
+
+已登录的电脑可复用 Studio 会话。首次使用请执行 `magpie plugin login stepfun-studio`。社区版和本地版共存时，请在插件列表中确认实际服务路径。若已安装社区版 `@latest`，可执行 `magpie plugin use @magpie-community/opencode-stepfun-studio-auth@latest stepfun-studio` 切回。
+
+### 社区版
+
+社区列表提供已发布的版本，版本号可能与开发版不同。
 
 ```sh
 magpie plugin add @magpie-community/opencode-stepfun-studio-auth
@@ -97,8 +111,12 @@ Studio 单次请求体上限约 1 MiB，插件按 JSON 转义后的 UTF-8 字节
 
 ## 短回复与异常结束
 
+- **0.5.8 的工具参数兼容**。部分 Studio 回复会把 Read 的 file_path 等字段额外包在 arguments 对象或 JSON 字符串里。仅当工具有必填项、没有声明 arguments 字段、外层只有这一个键，且内部字段、声明的基本类型和必填项匹配时，插件才解开一层。参数有歧义时不拼接、不补写。客户端仍负责完整的参数校验与权限检查。
+- **写入 Markdown 文件**。解析带代码围栏的 JSON 工具调用时，字符串内的反引号属于文件正文。工具调用中出现的 Markdown 示例不会提前结束这一段 JSON。
+- **多行文件**。对声明 file_path 和 content 两个必填字符串的 Write，插件在发送给 Studio 的工具说明中将 content 表示为字符串数组，按 LF 拼接后再把字符串交给客户端。客户端的工具定义保持不变，普通字符串仍可直接使用。数组末项为空字符串时保留末尾换行。完整的数组和参数对象后面若出现 Studio 的结束标签，正常结束时允许补齐缺少的最外层右括号。
+- **Write 混合格式**。Step 5 写入源码时偶尔以 JSON 开头、以 Studio 的 XML 结束标签收尾。只对可确认原路径、参数声明和完整结束标记的单条 Write 使用下述一次重写，不直接派发格式损坏的正文。这次格式修正关闭思考，可返回按行编码的字符串数组。插件核对路径、字段和非空内容，用换行连接各行。路径改变、混入其他调用或重写失败时停止。正常请求仍沿用客户端指定的推理强度。
 - **工具调用恢复**。如果 Studio 正常结束且仅输出了一条格式损坏的本地 JSON 调用，插件会核对开头的工具名、允许列表和实际用量。没有正文、原生工具或其他调用，且至少还剩 128 个输出 token 时，允许在同一 Studio 会话中追加一次格式重写。重写会消耗额外的输入额度和时间，两轮合计沿用原输出上限。
-- 仅接受重写后完整的单个 JSON 对象，工具名必须相同，参数必须是对象，拒绝重复键。重写结果仍需通过客户端的工具定义校验和权限检查。成功时合并两次用量。隐藏的重写轮不进入后续会话缓存，下一轮按客户端历史重建。截断、取消或失败的生成不会触发重写。
+- 仅接受重写后完整的单个 JSON 对象，可有一对完整的 JSON 代码围栏。工具名必须相同，字符串形式的参数需要严格解析成对象。重复键、额外正文和多条调用均拒绝。成功时合并两次用量。隐藏的重写轮不进入后续会话缓存，下一轮按客户端历史重建。截断、取消或失败的生成不会触发重写。
 - 输出上限不超过 128 tokens 且没有设置推理强度时，插件请求 `thinking: false`。实测 Studio 仍可能用完预算却不返回正文。短回复可以先试 512 tokens，工具调用可以先试 1024 tokens。`max_completion_tokens` 优先于 `max_tokens`，显式的 `reasoning_effort` 或 `reasoning.effort` 仍然生效。
 - **截断判断**。Studio 有时在输出用尽时仍返回 `MESSAGE_STATUS_SUCCESS`。插件会比对 `final` 事件中的实际输出用量和发给 Studio 的上限。达到上限就按可能截断处理，即使输出恰好完整也会采用这个保守判断。估算用量不参与判断。
 - 达到上限且已有正文时保留正文，返回 `finish_reason: length`。没有可用正文时报告 `studio_output_limit`，非流式返回 HTTP 400，已开始的流返回错误事件。插件不会自行放大预算或重发。被截断、被过滤和中断的轮次不进入会话缓存，也不会发出本地工具调用。
